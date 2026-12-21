@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::handler::get_native_rtp_capabilities;
 use crate::ortc;
+use crate::send_transport::{SendTransport, SendTransportOptions};
 use crate::transport::{RecvTransport, RecvTransportOptions};
 use mediasoup_types::rtp_parameters::{MediaKind, RtpCapabilities};
 
@@ -15,6 +16,8 @@ struct CanProduceByKind {
 #[derive(Debug)]
 struct LoadedDevice {
     recv_rtp_capabilities: RtpCapabilities,
+    send_rtp_capabilities: RtpCapabilities,
+    send_extended_rtp_capabilities: ortc::ExtendedRtpCapabilities,
     can_produce_by_kind: CanProduceByKind,
 }
 
@@ -58,6 +61,8 @@ impl Device {
 
         self.loaded = Some(LoadedDevice {
             recv_rtp_capabilities,
+            send_rtp_capabilities,
+            send_extended_rtp_capabilities: send_extended,
             can_produce_by_kind,
         });
         Ok(())
@@ -94,5 +99,22 @@ impl Device {
             .as_ref()
             .ok_or(Error::InvalidState("not loaded"))?;
         RecvTransport::new(options, loaded.recv_rtp_capabilities.clone()).await
+    }
+
+    /// Creates a Transport for sending media.
+    pub async fn create_send_transport(
+        &self,
+        options: SendTransportOptions,
+    ) -> Result<SendTransport> {
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or(Error::InvalidState("not loaded"))?;
+        SendTransport::new(
+            options,
+            loaded.send_rtp_capabilities.clone(),
+            loaded.send_extended_rtp_capabilities.clone(),
+        )
+        .await
     }
 }

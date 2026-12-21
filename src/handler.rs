@@ -1,16 +1,22 @@
 //! webrtc 0.21 handler for receiving media from mediasoup.
 
 use crate::error::{Error, Result};
-use crate::ortc;
+use crate::ortc::{self, ExtendedRtpCapabilities};
 use crate::remote_sdp::RemoteSdp;
-use crate::sdp_utils::{extract_dtls_parameters, extract_rtp_capabilities, format_parameters};
+use crate::sdp_utils::{
+    extract_dtls_parameters, extract_rtp_capabilities, format_parameters, parse_offer_media_section,
+};
 use crate::transport::TransportState;
 use async_trait::async_trait;
 use futures::channel::oneshot;
-use mediasoup_types::data_structures::{DtlsParameters, IceCandidate, IceParameters};
-use mediasoup_types::rtp_parameters::{MediaKind, RtpCapabilities, RtpParameters};
+use mediasoup_types::data_structures::{DtlsParameters, DtlsRole, IceCandidate, IceParameters};
+use mediasoup_types::rtp_parameters::{
+    MediaKind, RtpCapabilities, RtpEncodingParameters, RtpParameters,
+};
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RtpCodecKind,
+    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
+    RTCRtpEncodingParameters as WebRtcEncodingParameters, RTCRtpHeaderExtensionCapability,
+    RtpCodecKind,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -18,13 +24,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCPeerConnectionState, RTCSessionDescription, Registry,
     register_default_interceptors,
 };
-use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
+use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit, RtpTransceiver};
 
 pub(crate) type ConnectFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 pub(crate) type ConnectCallback = Arc<dyn Fn(DtlsParameters) -> ConnectFuture + Send + Sync>;
@@ -32,6 +39,11 @@ pub(crate) type ConnectCallback = Arc<dyn Fn(DtlsParameters) -> ConnectFuture + 
 pub(crate) struct ReceiveResult {
     pub local_id: String,
     pub track_rx: oneshot::Receiver<Arc<dyn TrackRemote>>,
+}
+
+pub(crate) struct SendResult {
+    pub local_id: String,
+    pub rtp_parameters: RtpParameters,
 }
 
 #[derive(Default)]
@@ -209,6 +221,7 @@ pub(crate) struct Handler {
     remote_sdp: Mutex<RemoteSdp>,
     state: Arc<Mutex<TransportState>>,
     tracks: Arc<Mutex<TrackRegistry>>,
+    send_extended_rtp_capabilities: Option<ExtendedRtpCapabilities>,
     connect_callback: Mutex<Option<ConnectCallback>>,
     dtls_setup_done: AtomicBool,
     next_mid: AtomicUsize,
@@ -224,8 +237,50 @@ impl Handler {
         listen_ip: Option<IpAddr>,
         state: Arc<Mutex<TransportState>>,
     ) -> Result<Self> {
+        Self::build(
+            ice_parameters,
+            ice_candidates,
+            dtls_parameters,
+            recv_rtp_capabilities,
+            None,
+            listen_ip,
+            state,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_send(
+        ice_parameters: IceParameters,
+        ice_candidates: Vec<IceCandidate>,
+        dtls_parameters: DtlsParameters,
+        send_rtp_capabilities: &RtpCapabilities,
+        extended_rtp_capabilities: ExtendedRtpCapabilities,
+        listen_ip: Option<IpAddr>,
+        state: Arc<Mutex<TransportState>>,
+    ) -> Result<Self> {
+        Self::build(
+            ice_parameters,
+            ice_candidates,
+            dtls_parameters,
+            send_rtp_capabilities,
+            Some(extended_rtp_capabilities),
+            listen_ip,
+            state,
+        )
+        .await
+    }
+
+    async fn build(
+        ice_parameters: IceParameters,
+        ice_candidates: Vec<IceCandidate>,
+        dtls_parameters: DtlsParameters,
+        capabilities: &RtpCapabilities,
+        send_extended_rtp_capabilities: Option<ExtendedRtpCapabilities>,
+        listen_ip: Option<IpAddr>,
+        state: Arc<Mutex<TransportState>>,
+    ) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
-        configure_media_engine(&mut media_engine, recv_rtp_capabilities)?;
+        configure_media_engine(&mut media_engine, capabilities)?;
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
 
         let tracks = Arc::new(Mutex::new(TrackRegistry::default()));
@@ -254,6 +309,7 @@ impl Handler {
             )),
             state,
             tracks,
+            send_extended_rtp_capabilities,
             connect_callback: Mutex::new(None),
             dtls_setup_done: AtomicBool::new(false),
             next_mid: AtomicUsize::new(0),
@@ -316,7 +372,7 @@ impl Handler {
         let answer = self.pc.create_answer(None).await?;
 
         if !self.is_transport_ready() {
-            self.setup_transport(&answer.sdp).await?;
+            self.setup_transport(&answer.sdp, None).await?;
         }
 
         let track_rx = self
@@ -333,6 +389,104 @@ impl Handler {
         }
 
         Ok(ReceiveResult { local_id, track_rx })
+    }
+
+    pub(crate) async fn send(
+        &self,
+        kind: MediaKind,
+        track: Arc<dyn TrackLocal>,
+        encodings: Vec<RtpEncodingParameters>,
+    ) -> Result<SendResult> {
+        let _guard = self.op_lock.lock().await;
+        if self.is_closed() {
+            return Err(Error::InvalidState("closed"));
+        }
+        let extended = self
+            .send_extended_rtp_capabilities
+            .as_ref()
+            .ok_or(Error::Unsupported("not a sending transport"))?;
+
+        let mut sending_rtp_parameters = ortc::get_sending_rtp_parameters(kind, extended);
+        sending_rtp_parameters.codecs = ortc::reduce_codecs(sending_rtp_parameters.codecs)?;
+        let mut sending_remote_rtp_parameters =
+            ortc::get_sending_remote_rtp_parameters(kind, extended);
+        sending_remote_rtp_parameters.codecs =
+            ortc::reduce_codecs(sending_remote_rtp_parameters.codecs)?;
+
+        let track_media = track.track().await;
+        let (ms_encodings, webrtc_encodings) =
+            normalize_send_encodings(encodings, track_media.codings());
+        let init = RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Sendonly,
+            streams: Vec::new(),
+            send_encodings: webrtc_encodings,
+        };
+        let transceiver = self
+            .pc
+            .add_transceiver_from_track(track.clone(), Some(init))
+            .await?;
+
+        let result = async {
+            let offer = self.pc.create_offer(None).await?;
+            if !self.is_transport_ready() {
+                self.setup_transport(&offer.sdp, Some(DtlsRole::Client))
+                    .await?;
+                self.remote_sdp
+                    .lock()
+                    .expect("remote sdp lock")
+                    .update_dtls_role(DtlsRole::Server);
+            }
+            self.pc.set_local_description(offer.clone()).await?;
+            let local_id = transceiver
+                .mid()
+                .await?
+                .ok_or_else(|| Error::Sdp("missing mid in offer".to_owned()))?;
+            let local_sdp = self
+                .pc
+                .local_description()
+                .await
+                .map(|description| description.sdp)
+                .unwrap_or(offer.sdp);
+            let offer_info = parse_offer_media_section(&local_sdp, &local_id)?;
+            if offer_info.extmap_allow_mixed {
+                self.remote_sdp
+                    .lock()
+                    .expect("remote sdp lock")
+                    .set_session_extmap_allow_mixed();
+            }
+
+            sending_rtp_parameters.mid = Some(local_id.clone());
+            sending_rtp_parameters.rtcp.cname = offer_info
+                .cname
+                .clone()
+                .or_else(|| Some(track_media.stream_id().to_string()));
+            sending_rtp_parameters.msid = offer_info.msid.clone().or_else(|| {
+                Some(format!(
+                    "{} {}",
+                    track_media.stream_id(),
+                    track_media.track_id()
+                ))
+            });
+            sending_rtp_parameters.encodings = ms_encodings;
+
+            let answer_sdp = {
+                let mut remote_sdp = self.remote_sdp.lock().expect("remote sdp lock");
+                remote_sdp.send(&offer_info, &sending_remote_rtp_parameters)?;
+                remote_sdp.get_sdp()
+            };
+            let answer = RTCSessionDescription::answer(answer_sdp)?;
+            self.pc.set_remote_description(answer).await?;
+            Ok(SendResult {
+                local_id,
+                rtp_parameters: sending_rtp_parameters,
+            })
+        }
+        .await;
+
+        if result.is_err() {
+            let _ = transceiver.stop().await;
+        }
+        result
     }
 
     pub(crate) async fn pause_receiving(&self, mid: &str) -> Result<()> {
@@ -374,6 +528,58 @@ impl Handler {
         self.renegotiate(offer_sdp).await
     }
 
+    pub(crate) async fn pause_sending(&self, mid: &str) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        if self.is_closed() {
+            return Err(Error::InvalidState("closed"));
+        }
+        let transceiver = self.find_transceiver(mid).await?;
+        transceiver
+            .set_direction(RTCRtpTransceiverDirection::Inactive)
+            .await?;
+        self.remote_sdp
+            .lock()
+            .expect("remote sdp lock")
+            .pause_media_section(mid)?;
+        self.renegotiate_sending().await
+    }
+
+    pub(crate) async fn resume_sending(&self, mid: &str) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        if self.is_closed() {
+            return Err(Error::InvalidState("closed"));
+        }
+        let transceiver = self.find_transceiver(mid).await?;
+        transceiver
+            .set_direction(RTCRtpTransceiverDirection::Sendonly)
+            .await?;
+        self.remote_sdp
+            .lock()
+            .expect("remote sdp lock")
+            .resume_sending_media_section(mid)?;
+        self.renegotiate_sending().await
+    }
+
+    pub(crate) async fn stop_sending(&self, mid: &str) -> Result<()> {
+        let _guard = self.op_lock.lock().await;
+        if self.is_closed() {
+            return Ok(());
+        }
+        let transceiver = self.find_transceiver(mid).await?;
+        if let Some(sender) = transceiver.sender().await? {
+            self.pc.remove_track(&sender).await?;
+        }
+        let closed = self
+            .remote_sdp
+            .lock()
+            .expect("remote sdp lock")
+            .close_media_section(mid)?;
+        if closed {
+            let _ = transceiver.stop().await;
+        }
+        self.renegotiate_sending().await
+    }
+
     pub(crate) async fn close(&self) -> Result<()> {
         let _guard = self.op_lock.lock().await;
         if self.is_closed() {
@@ -387,8 +593,11 @@ impl Handler {
         Ok(())
     }
 
-    async fn setup_transport(&self, local_sdp: &str) -> Result<()> {
-        let dtls_parameters = extract_dtls_parameters(local_sdp)?;
+    async fn setup_transport(&self, local_sdp: &str, forced_role: Option<DtlsRole>) -> Result<()> {
+        let mut dtls_parameters = extract_dtls_parameters(local_sdp)?;
+        if let Some(role) = forced_role {
+            dtls_parameters.role = role;
+        }
         let callback = self
             .connect_callback
             .lock()
@@ -399,6 +608,24 @@ impl Handler {
         };
         callback(dtls_parameters).await?;
         self.dtls_setup_done.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn find_transceiver(&self, mid: &str) -> Result<Arc<dyn RtpTransceiver>> {
+        for transceiver in self.pc.get_transceivers().await {
+            if transceiver.mid().await?.as_deref() == Some(mid) {
+                return Ok(transceiver);
+            }
+        }
+        Err(Error::InvalidState("associated transceiver not found"))
+    }
+
+    async fn renegotiate_sending(&self) -> Result<()> {
+        let offer = self.pc.create_offer(None).await?;
+        self.pc.set_local_description(offer).await?;
+        let answer_sdp = self.remote_sdp.lock().expect("remote sdp lock").get_sdp();
+        let answer = RTCSessionDescription::answer(answer_sdp)?;
+        self.pc.set_remote_description(answer).await?;
         Ok(())
     }
 
@@ -417,4 +644,90 @@ fn msid_stream_id(rtp_parameters: &RtpParameters) -> Option<String> {
         .next()
         .filter(|stream_id| !stream_id.is_empty())
         .map(str::to_owned)
+}
+
+fn normalize_send_encodings(
+    encodings: Vec<RtpEncodingParameters>,
+    track_codings: &[WebRtcEncodingParameters],
+) -> (Vec<RtpEncodingParameters>, Vec<WebRtcEncodingParameters>) {
+    let mut ms_encodings = if encodings.is_empty() {
+        if track_codings.is_empty() {
+            vec![RtpEncodingParameters {
+                ssrc: Some(rand::random::<u32>()),
+                ..Default::default()
+            }]
+        } else {
+            track_codings
+                .iter()
+                .map(|coding| {
+                    let mut encoding = RtpEncodingParameters {
+                        ssrc: coding
+                            .rtp_coding_parameters
+                            .ssrc
+                            .or_else(|| Some(rand::random::<u32>())),
+                        rid: Some(coding.rtp_coding_parameters.rid.clone())
+                            .filter(|rid| !rid.is_empty()),
+                        ..Default::default()
+                    };
+                    if coding.max_bitrate > 0 {
+                        encoding.max_bitrate = Some(u64::from(coding.max_bitrate));
+                    }
+                    encoding
+                })
+                .collect()
+        }
+    } else {
+        let input_len = encodings.len();
+        encodings
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut encoding)| {
+                let track_coding = track_codings.get(index);
+                if encoding.ssrc.is_none() {
+                    encoding.ssrc = track_coding
+                        .and_then(|coding| coding.rtp_coding_parameters.ssrc)
+                        .or_else(|| Some(rand::random::<u32>()));
+                }
+                let track_rid = track_coding
+                    .map(|coding| coding.rtp_coding_parameters.rid.clone())
+                    .filter(|rid| !rid.is_empty());
+                encoding.rid = encoding
+                    .rid
+                    .filter(|rid| !rid.is_empty())
+                    .or(track_rid)
+                    .or_else(|| (input_len > 1).then(|| format!("r{index}")));
+                encoding
+            })
+            .collect()
+    };
+
+    if ms_encodings.len() > 1 {
+        for (index, encoding) in ms_encodings.iter_mut().enumerate() {
+            if encoding.rid.is_none() {
+                encoding.rid = Some(format!("r{index}"));
+            }
+        }
+    }
+
+    let webrtc_encodings = ms_encodings
+        .iter()
+        .map(|encoding| WebRtcEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                rid: encoding.rid.clone().unwrap_or_default(),
+                ssrc: encoding.ssrc,
+                rtx: None,
+                fec: None,
+            },
+            active: true,
+            codec: RTCRtpCodec::default(),
+            max_bitrate: encoding
+                .max_bitrate
+                .map(|bitrate| bitrate.min(u64::from(u32::MAX)) as u32)
+                .unwrap_or(0),
+            max_framerate: None,
+            scale_resolution_down_by: None,
+        })
+        .collect();
+
+    (ms_encodings, webrtc_encodings)
 }

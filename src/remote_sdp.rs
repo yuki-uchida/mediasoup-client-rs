@@ -6,9 +6,9 @@ use crate::ortc::{
     codec_parameters_channels, codec_parameters_clock_rate, codec_parameters_mime_string,
     codec_parameters_parameters,
 };
-use crate::sdp_utils::format_parameters;
+use crate::sdp_utils::{OfferMediaSectionInfo, format_parameters};
 use mediasoup_types::data_structures::{
-    DtlsFingerprint, DtlsParameters, IceCandidate, IceCandidateTcpType, IceCandidateType,
+    DtlsFingerprint, DtlsParameters, DtlsRole, IceCandidate, IceCandidateTcpType, IceCandidateType,
     IceParameters, Protocol,
 };
 use mediasoup_types::rtp_parameters::{MediaKind, RtpParameters};
@@ -17,6 +17,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
     SendOnly,
+    RecvOnly,
     Inactive,
 }
 
@@ -24,6 +25,7 @@ impl Direction {
     fn as_str(self) -> &'static str {
         match self {
             Self::SendOnly => "sendonly",
+            Self::RecvOnly => "recvonly",
             Self::Inactive => "inactive",
         }
     }
@@ -249,6 +251,273 @@ impl RemoteOfferMediaSection {
     }
 }
 
+#[derive(Debug, Clone)]
+struct RemoteAnswerMediaSection {
+    mid: String,
+    kind: MediaKind,
+    port: u16,
+    direction: Direction,
+    dtls_role: DtlsRole,
+    ice_ufrag: Option<String>,
+    ice_pwd: Option<String>,
+    payloads: Vec<u8>,
+    rtp: Vec<RtpLine>,
+    fmtp: Vec<(u8, String)>,
+    rtcp_fb: Vec<(u8, String, Option<String>)>,
+    extmap: Vec<(u16, String)>,
+    simulcast: Option<(String, Vec<String>)>,
+    extmap_allow_mixed: bool,
+}
+
+impl RemoteAnswerMediaSection {
+    fn new(
+        ice_parameters: &IceParameters,
+        dtls_parameters: &DtlsParameters,
+        offer_info: &OfferMediaSectionInfo,
+        answer_rtp_parameters: &RtpParameters,
+    ) -> Self {
+        let mut section = Self {
+            mid: offer_info.mid.clone(),
+            kind: offer_info.kind,
+            port: 7,
+            direction: Direction::RecvOnly,
+            dtls_role: dtls_parameters.role,
+            ice_ufrag: Some(ice_parameters.username_fragment.clone()),
+            ice_pwd: Some(ice_parameters.password.clone()),
+            payloads: Vec::new(),
+            rtp: Vec::new(),
+            fmtp: Vec::new(),
+            rtcp_fb: Vec::new(),
+            extmap: Vec::new(),
+            simulcast: None,
+            extmap_allow_mixed: offer_info.extmap_allow_mixed,
+        };
+
+        for codec in &answer_rtp_parameters.codecs {
+            let payload_type = codec.payload_type();
+            let mime_type = codec_parameters_mime_string(codec);
+            let codec_name = mime_type
+                .split_once('/')
+                .map_or(mime_type, |(_, name)| name)
+                .to_owned();
+            section.rtp.push(RtpLine {
+                payload: payload_type,
+                codec: codec_name,
+                clock_rate: codec_parameters_clock_rate(codec),
+                channels: codec_parameters_channels(codec),
+            });
+            section.payloads.push(payload_type);
+
+            let config = format_parameters(codec_parameters_parameters(codec));
+            if !config.is_empty() {
+                section.fmtp.push((payload_type, config));
+            }
+            for feedback in codec.rtcp_feedback() {
+                let (feedback_type, parameter) = feedback.as_type_parameter();
+                section.rtcp_fb.push((
+                    payload_type,
+                    feedback_type.to_owned(),
+                    if parameter.is_empty() {
+                        None
+                    } else {
+                        Some(parameter.to_owned())
+                    },
+                ));
+            }
+        }
+
+        for extension in &answer_rtp_parameters.header_extensions {
+            if !offer_info
+                .extmap_uris
+                .iter()
+                .any(|uri| uri == extension.uri.as_str())
+            {
+                continue;
+            }
+            section
+                .extmap
+                .push((extension.id, extension.uri.as_str().to_owned()));
+        }
+
+        if let Some(simulcast) = &offer_info.simulcast {
+            section.simulcast = Some((simulcast.list.clone(), simulcast.rids.clone()));
+        }
+
+        section
+    }
+
+    fn closed(&self) -> bool {
+        self.port == 0
+    }
+
+    fn pause(&mut self) {
+        self.direction = Direction::Inactive;
+    }
+
+    fn resume(&mut self) {
+        self.direction = Direction::RecvOnly;
+    }
+
+    fn close(&mut self) {
+        self.pause();
+        self.port = 0;
+        self.ice_ufrag = None;
+        self.ice_pwd = None;
+        self.rtp.clear();
+        self.fmtp.clear();
+        self.rtcp_fb.clear();
+        self.simulcast = None;
+        self.extmap_allow_mixed = false;
+    }
+
+    fn set_dtls_role(&mut self, role: DtlsRole) {
+        self.dtls_role = role;
+    }
+
+    fn render(&self, candidates: &[IceCandidate], out: &mut String) {
+        let kind = match self.kind {
+            MediaKind::Audio => "audio",
+            MediaKind::Video => "video",
+        };
+        out.push_str(&format!("m={kind} {} UDP/TLS/RTP/SAVPF", self.port));
+        for payload_type in &self.payloads {
+            out.push_str(&format!(" {payload_type}"));
+        }
+        out.push_str("\r\n");
+        out.push_str("c=IN IP4 127.0.0.1\r\n");
+        out.push_str(&format!("a=mid:{}\r\n", self.mid));
+        out.push_str(&format!("a=setup:{}\r\n", setup_string(self.dtls_role)));
+
+        if !self.closed() {
+            if let (Some(ufrag), Some(pwd)) = (&self.ice_ufrag, &self.ice_pwd) {
+                out.push_str(&format!("a=ice-ufrag:{ufrag}\r\n"));
+                out.push_str(&format!("a=ice-pwd:{pwd}\r\n"));
+            }
+            for candidate in candidates {
+                out.push_str(&candidate_line(candidate));
+                out.push_str("\r\n");
+            }
+            out.push_str("a=end-of-candidates\r\n");
+            out.push_str("a=ice-options:renomination\r\n");
+        }
+
+        out.push_str(&format!("a={}\r\n", self.direction.as_str()));
+
+        if !self.closed() {
+            for rtp in &self.rtp {
+                out.push_str(&format!(
+                    "a=rtpmap:{} {}/{}",
+                    rtp.payload, rtp.codec, rtp.clock_rate
+                ));
+                if let Some(channels) = rtp.channels
+                    && channels > 1
+                {
+                    out.push_str(&format!("/{channels}"));
+                }
+                out.push_str("\r\n");
+            }
+            for (payload_type, config) in &self.fmtp {
+                out.push_str(&format!("a=fmtp:{payload_type} {config}\r\n"));
+            }
+            for (payload_type, feedback_type, parameter) in &self.rtcp_fb {
+                match parameter {
+                    Some(parameter) => out.push_str(&format!(
+                        "a=rtcp-fb:{payload_type} {feedback_type} {parameter}\r\n"
+                    )),
+                    None => out.push_str(&format!("a=rtcp-fb:{payload_type} {feedback_type}\r\n")),
+                }
+            }
+            if let Some((list, rids)) = &self.simulcast {
+                out.push_str(&format!("a=simulcast:recv {list}\r\n"));
+                for rid in rids {
+                    out.push_str(&format!("a=rid:{rid} recv\r\n"));
+                }
+            }
+            out.push_str("a=rtcp-mux\r\n");
+            out.push_str("a=rtcp-rsize\r\n");
+        }
+
+        for (id, uri) in &self.extmap {
+            out.push_str(&format!("a=extmap:{id} {uri}\r\n"));
+        }
+        if self.extmap_allow_mixed {
+            out.push_str("a=extmap-allow-mixed\r\n");
+        }
+    }
+}
+
+fn setup_string(role: DtlsRole) -> &'static str {
+    match role {
+        DtlsRole::Client => "active",
+        DtlsRole::Server => "passive",
+        DtlsRole::Auto => "actpass",
+    }
+}
+
+#[derive(Debug)]
+enum MediaSection {
+    Offer(RemoteOfferMediaSection),
+    Answer(RemoteAnswerMediaSection),
+}
+
+impl MediaSection {
+    fn mid(&self) -> &str {
+        match self {
+            Self::Offer(section) => &section.mid,
+            Self::Answer(section) => &section.mid,
+        }
+    }
+
+    fn kind(&self) -> MediaKind {
+        match self {
+            Self::Offer(section) => section.kind,
+            Self::Answer(section) => section.kind,
+        }
+    }
+
+    fn closed(&self) -> bool {
+        match self {
+            Self::Offer(section) => section.closed(),
+            Self::Answer(section) => section.closed(),
+        }
+    }
+
+    fn pause(&mut self) {
+        match self {
+            Self::Offer(section) => section.pause(),
+            Self::Answer(section) => section.pause(),
+        }
+    }
+
+    fn resume(&mut self) {
+        match self {
+            Self::Offer(section) => section.resume(),
+            Self::Answer(section) => section.resume(),
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Self::Offer(section) => section.close(),
+            Self::Answer(section) => section.close(),
+        }
+    }
+
+    fn set_dtls_role(&mut self, role: DtlsRole) {
+        match self {
+            Self::Offer(_) => {}
+            Self::Answer(section) => section.set_dtls_role(role),
+        }
+    }
+
+    fn render(&self, candidates: &[IceCandidate], out: &mut String) {
+        match self {
+            Self::Offer(section) => section.render(candidates, out),
+            Self::Answer(section) => section.render(candidates, out),
+        }
+    }
+}
+
 fn candidate_line(candidate: &IceCandidate) -> String {
     let protocol = match candidate.protocol {
         Protocol::Udp => "udp",
@@ -288,7 +557,7 @@ pub(crate) struct RemoteSdp {
     ice_parameters: IceParameters,
     ice_candidates: Vec<IceCandidate>,
     dtls_parameters: DtlsParameters,
-    media_sections: Vec<RemoteOfferMediaSection>,
+    media_sections: Vec<MediaSection>,
     mid_to_index: HashMap<String, usize>,
     first_mid: Option<String>,
     session_version: u64,
@@ -317,6 +586,17 @@ impl RemoteSdp {
         self.mid_to_index.contains_key(mid)
     }
 
+    pub(crate) fn set_session_extmap_allow_mixed(&mut self) {
+        self.extmap_allow_mixed = true;
+    }
+
+    pub(crate) fn update_dtls_role(&mut self, role: DtlsRole) {
+        self.dtls_parameters.role = role;
+        for section in &mut self.media_sections {
+            section.set_dtls_role(role);
+        }
+    }
+
     pub(crate) fn receive(
         &mut self,
         mid: &str,
@@ -329,22 +609,22 @@ impl RemoteSdp {
         // mediasoup can send both at any time.
         self.extmap_allow_mixed = true;
 
-        let section = RemoteOfferMediaSection::new(
+        let section = MediaSection::Offer(RemoteOfferMediaSection::new(
             &self.ice_parameters,
             mid,
             kind,
             offer_rtp_parameters,
             stream_id,
             track_id,
-        );
+        ));
 
         // Recycle a closed media section of the same kind when possible.
         if let Some(index) = self
             .media_sections
             .iter()
-            .position(|section| section.closed() && section.kind == kind)
+            .position(|section| section.closed() && section.kind() == kind)
         {
-            let old_mid = self.media_sections[index].mid.clone();
+            let old_mid = self.media_sections[index].mid().to_owned();
             self.media_sections[index] = section;
             self.mid_to_index.remove(&old_mid);
             self.mid_to_index.insert(mid.to_owned(), index);
@@ -358,6 +638,31 @@ impl RemoteSdp {
         }
     }
 
+    pub(crate) fn send(
+        &mut self,
+        offer_info: &OfferMediaSectionInfo,
+        answer_rtp_parameters: &RtpParameters,
+    ) -> Result<()> {
+        let section = MediaSection::Answer(RemoteAnswerMediaSection::new(
+            &self.ice_parameters,
+            &self.dtls_parameters,
+            offer_info,
+            answer_rtp_parameters,
+        ));
+
+        if let Some(index) = self.mid_to_index.get(&offer_info.mid).copied() {
+            self.media_sections[index] = section;
+        } else {
+            if self.first_mid.is_none() {
+                self.first_mid = Some(offer_info.mid.clone());
+            }
+            let index = self.media_sections.len();
+            self.media_sections.push(section);
+            self.mid_to_index.insert(offer_info.mid.clone(), index);
+        }
+        Ok(())
+    }
+
     pub(crate) fn pause_media_section(&mut self, mid: &str) -> Result<()> {
         let section = self.find_media_section_mut(mid)?;
         section.pause();
@@ -365,6 +670,12 @@ impl RemoteSdp {
     }
 
     pub(crate) fn resume_receiving_media_section(&mut self, mid: &str) -> Result<()> {
+        let section = self.find_media_section_mut(mid)?;
+        section.resume();
+        Ok(())
+    }
+
+    pub(crate) fn resume_sending_media_section(&mut self, mid: &str) -> Result<()> {
         let section = self.find_media_section_mut(mid)?;
         section.resume();
         Ok(())
@@ -411,7 +722,7 @@ impl RemoteSdp {
             .media_sections
             .iter()
             .filter(|section| !section.closed())
-            .map(|section| section.mid.as_str())
+            .map(|section| section.mid())
             .collect();
         if !bundle_mids.is_empty() {
             sdp.push_str(&format!("a=group:BUNDLE {}\r\n", bundle_mids.join(" ")));
@@ -442,7 +753,7 @@ impl RemoteSdp {
             .ok_or_else(|| Error::Sdp(format!("no media section found with mid '{mid}'")))
     }
 
-    fn find_media_section_mut(&mut self, mid: &str) -> Result<&mut RemoteOfferMediaSection> {
+    fn find_media_section_mut(&mut self, mid: &str) -> Result<&mut MediaSection> {
         let index = self.find_media_section_index(mid)?;
         Ok(&mut self.media_sections[index])
     }
@@ -494,6 +805,25 @@ mod tests {
         parameters
     }
 
+    fn video_parameters() -> RtpParameters {
+        let mut parameters = RtpParameters::default();
+        parameters.codecs.push(RtpCodecParameters::Video {
+            mime_type: mediasoup_types::rtp_parameters::MimeTypeVideo::H264,
+            payload_type: 102,
+            clock_rate: NonZeroU32::new(90_000).unwrap(),
+            parameters: RtpCodecParametersParameters::default(),
+            rtcp_feedback: Vec::new(),
+        });
+        parameters.header_extensions.push(
+            mediasoup_types::rtp_parameters::RtpHeaderExtensionParameters {
+                uri: mediasoup_types::rtp_parameters::RtpHeaderExtensionUri::Mid,
+                id: 1,
+                encrypt: false,
+            },
+        );
+        parameters
+    }
+
     #[test]
     fn builds_offer_and_recycles_closed_section() {
         let mut remote_sdp = RemoteSdp::new(
@@ -538,5 +868,44 @@ mod tests {
         assert!(remote_sdp.has_mid("2"));
         let sdp = remote_sdp.get_sdp();
         assert!(sdp.contains("a=group:BUNDLE 0 2\r\n"));
+    }
+
+    #[test]
+    fn builds_answer_with_simulcast_and_pause_resume() {
+        let mut remote_sdp = RemoteSdp::new(ice_parameters(), vec![], dtls_parameters());
+        remote_sdp.update_dtls_role(DtlsRole::Server);
+        remote_sdp.set_session_extmap_allow_mixed();
+        let offer_info = OfferMediaSectionInfo {
+            mid: "0".to_owned(),
+            kind: MediaKind::Video,
+            extmap_uris: vec!["urn:ietf:params:rtp-hdrext:sdes:mid".to_owned()],
+            extmap_allow_mixed: true,
+            simulcast: Some(crate::sdp_utils::SimulcastOffer {
+                list: "r0;r1".to_owned(),
+                rids: vec!["r0".to_owned(), "r1".to_owned()],
+            }),
+            cname: Some("cname".to_owned()),
+            msid: Some("stream track".to_owned()),
+        };
+        remote_sdp.send(&offer_info, &video_parameters()).unwrap();
+
+        let sdp = remote_sdp.get_sdp();
+        assert!(sdp.contains("a=group:BUNDLE 0\r\n"));
+        assert!(sdp.contains("m=video 7 UDP/TLS/RTP/SAVPF 102\r\n"));
+        assert!(sdp.contains("a=mid:0\r\n"));
+        assert!(sdp.contains("a=setup:passive\r\n"));
+        assert!(sdp.contains("a=recvonly\r\n"));
+        assert!(sdp.contains("a=simulcast:recv r0;r1\r\n"));
+        assert!(sdp.contains("a=rid:r0 recv\r\n"));
+        assert!(sdp.contains("a=rid:r1 recv\r\n"));
+        assert!(sdp.contains("a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n"));
+        assert!(sdp.contains("a=extmap-allow-mixed\r\n"));
+
+        remote_sdp.pause_media_section("0").unwrap();
+        assert!(remote_sdp.get_sdp().contains("a=inactive\r\n"));
+        remote_sdp.resume_sending_media_section("0").unwrap();
+        assert!(remote_sdp.get_sdp().contains("a=recvonly\r\n"));
+        assert!(!remote_sdp.close_media_section("0").unwrap());
+        assert!(remote_sdp.get_sdp().contains("a=inactive\r\n"));
     }
 }

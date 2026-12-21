@@ -26,6 +26,9 @@ pub enum Error {
     /// The transport connect callback failed.
     #[error("connect handler error: {0}")]
     ConnectHandler(String),
+    /// The transport produce callback failed.
+    #[error("produce handler error: {0}")]
+    ProduceHandler(String),
     /// An error from the underlying webrtc crate.
     #[error("webrtc error: {0}")]
     WebRtc(#[from] webrtc::error::Error),

@@ -1289,6 +1289,7 @@ dependencies = [
  "h264-profile-level-id",
  "mediasoup",
  "mediasoup-types",
+ "rand 0.9.5",
  "rtc",
  "serde_json",
  "thiserror 2.0.21",

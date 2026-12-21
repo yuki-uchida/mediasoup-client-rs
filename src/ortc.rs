@@ -27,6 +27,7 @@ pub(crate) struct ExtendedRtpCodecCapability {
     pub clock_rate: u32,
     pub channels: Option<u8>,
     pub local_parameters: RtpCodecParametersParameters,
+    pub remote_parameters: RtpCodecParametersParameters,
     pub rtcp_feedback: Vec<RtcpFeedback>,
 }
 
@@ -242,6 +243,7 @@ pub(crate) fn get_extended_rtp_capabilities(
             clock_rate: codec_capability_clock_rate(local_codec),
             channels: codec_capability_channels(local_codec),
             local_parameters: codec_capability_parameters(local_codec).clone(),
+            remote_parameters: codec_capability_parameters(remote_codec).clone(),
             rtcp_feedback: reduce_rtcp_feedback(
                 codec_capability_rtcp_feedback(local_codec),
                 codec_capability_rtcp_feedback(remote_codec),
@@ -428,6 +430,153 @@ pub(crate) fn can_send(kind: MediaKind, rtp_capabilities: &RtpCapabilities) -> b
         .codecs
         .iter()
         .any(|codec| codec_capability_kind(codec) == kind)
+}
+
+/// Generates RTP parameters of the given kind for sending media.
+pub(crate) fn get_sending_rtp_parameters(
+    kind: MediaKind,
+    extended_capabilities: &ExtendedRtpCapabilities,
+) -> RtpParameters {
+    get_sending_rtp_parameters_inner(kind, extended_capabilities, false)
+}
+
+/// Generates RTP parameters of the given kind suitable for the remote SDP answer.
+pub(crate) fn get_sending_remote_rtp_parameters(
+    kind: MediaKind,
+    extended_capabilities: &ExtendedRtpCapabilities,
+) -> RtpParameters {
+    get_sending_rtp_parameters_inner(kind, extended_capabilities, true)
+}
+
+fn get_sending_rtp_parameters_inner(
+    kind: MediaKind,
+    extended_capabilities: &ExtendedRtpCapabilities,
+    use_remote_parameters: bool,
+) -> RtpParameters {
+    let mut rtp_parameters = RtpParameters::default();
+
+    for extended_codec in &extended_capabilities.codecs {
+        let codec_kind = match extended_codec.mime_type {
+            MimeType::Audio(_) => MediaKind::Audio,
+            MimeType::Video(_) => MediaKind::Video,
+        };
+        if codec_kind != kind {
+            continue;
+        }
+
+        let clock_rate = std::num::NonZeroU32::new(extended_codec.clock_rate)
+            .expect("validated codec clock rate");
+        let parameters = if use_remote_parameters {
+            extended_codec.remote_parameters.clone()
+        } else {
+            extended_codec.local_parameters.clone()
+        };
+        let rtcp_feedback = extended_codec.rtcp_feedback.clone();
+
+        match extended_codec.mime_type {
+            MimeType::Audio(mime_type) => {
+                let channels = std::num::NonZeroU8::new(extended_codec.channels.unwrap_or(1))
+                    .expect("validated audio codec channels");
+                rtp_parameters.codecs.push(RtpCodecParameters::Audio {
+                    mime_type,
+                    payload_type: extended_codec.local_payload_type,
+                    clock_rate,
+                    channels,
+                    parameters,
+                    rtcp_feedback,
+                });
+                if let Some(rtx_payload_type) = extended_codec.local_rtx_payload_type {
+                    let mut rtx_parameters = RtpCodecParametersParameters::default();
+                    rtx_parameters.insert("apt", extended_codec.local_payload_type);
+                    rtp_parameters.codecs.push(RtpCodecParameters::Audio {
+                        mime_type: MimeTypeAudio::Rtx,
+                        payload_type: rtx_payload_type,
+                        clock_rate,
+                        channels,
+                        parameters: rtx_parameters,
+                        rtcp_feedback: Vec::new(),
+                    });
+                }
+            }
+            MimeType::Video(mime_type) => {
+                rtp_parameters.codecs.push(RtpCodecParameters::Video {
+                    mime_type,
+                    payload_type: extended_codec.local_payload_type,
+                    clock_rate,
+                    parameters,
+                    rtcp_feedback,
+                });
+                if let Some(rtx_payload_type) = extended_codec.local_rtx_payload_type {
+                    let mut rtx_parameters = RtpCodecParametersParameters::default();
+                    rtx_parameters.insert("apt", extended_codec.local_payload_type);
+                    rtp_parameters.codecs.push(RtpCodecParameters::Video {
+                        mime_type: MimeTypeVideo::Rtx,
+                        payload_type: rtx_payload_type,
+                        clock_rate,
+                        parameters: rtx_parameters,
+                        rtcp_feedback: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    for extended_extension in &extended_capabilities.header_extensions {
+        if extended_extension.kind != kind
+            || !matches!(
+                extended_extension.direction,
+                RtpHeaderExtensionDirection::SendRecv | RtpHeaderExtensionDirection::SendOnly
+            )
+        {
+            continue;
+        }
+        rtp_parameters.header_extensions.push(
+            mediasoup_types::rtp_parameters::RtpHeaderExtensionParameters {
+                uri: extended_extension.uri,
+                id: extended_extension.send_id,
+                encrypt: extended_extension.encrypt,
+            },
+        );
+    }
+
+    if use_remote_parameters {
+        let has_transport_cc = rtp_parameters.header_extensions.iter().any(|extension| {
+            extension.uri
+                == mediasoup_types::rtp_parameters::RtpHeaderExtensionUri::TransportWideCcDraft01
+        });
+        let has_abs_send_time = rtp_parameters.header_extensions.iter().any(|extension| {
+            extension.uri == mediasoup_types::rtp_parameters::RtpHeaderExtensionUri::AbsSendTime
+        });
+        for codec in &mut rtp_parameters.codecs {
+            let feedback = codec.rtcp_feedback_mut();
+            if has_transport_cc {
+                feedback.retain(|feedback| feedback.as_type_parameter().0 != "goog-remb");
+            } else if has_abs_send_time {
+                feedback.retain(|feedback| feedback.as_type_parameter().0 != "transport-cc");
+            } else {
+                feedback.retain(|feedback| {
+                    let (typ, _) = feedback.as_type_parameter();
+                    typ != "transport-cc" && typ != "goog-remb"
+                });
+            }
+        }
+    }
+
+    rtp_parameters
+}
+
+/// Keeps the first media codec and its RTX codec when present.
+pub(crate) fn reduce_codecs(codecs: Vec<RtpCodecParameters>) -> Result<Vec<RtpCodecParameters>> {
+    let Some(first) = codecs.first().cloned() else {
+        return Err(Error::RtpParameters("no matching codec found".to_owned()));
+    };
+    let mut reduced = vec![first];
+    if let Some(second) = codecs.get(1)
+        && second.is_rtx()
+    {
+        reduced.push(second.clone());
+    }
+    Ok(reduced)
 }
 
 /// Whether the given RTP parameters can be received with the given RTP
