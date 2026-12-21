@@ -7,6 +7,7 @@ use mediasoup_client_rs::mediasoup_types::rtp_parameters::{
     RtpHeaderExtensionParameters, RtpHeaderExtensionUri, RtpParameters,
 };
 use mediasoup_client_rs::webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use mediasoup_client_rs::webrtc::peer_connection::RTCIceTransportPolicy;
 use mediasoup_client_rs::{
     ConsumeOptions, Device, Error, RecvTransport, RecvTransportOptions, TransportState,
 };
@@ -220,6 +221,8 @@ async fn consumes_audio_and_video_rtp_from_mediasoup() {
             ice_candidates: server_transport.ice_candidates().clone(),
             dtls_parameters: server_transport.dtls_parameters(),
             listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
         })
         .await
         .expect("failed to create recv transport");

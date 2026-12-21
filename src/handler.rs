@@ -28,8 +28,8 @@ use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-    RTCConfigurationBuilder, RTCPeerConnectionState, RTCSessionDescription, Registry,
-    register_default_interceptors,
+    RTCConfiguration, RTCConfigurationBuilder, RTCIceServer, RTCIceTransportPolicy,
+    RTCPeerConnectionState, RTCSessionDescription, Registry, register_default_interceptors,
 };
 use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit, RtpTransceiver};
 
@@ -44,6 +44,15 @@ pub(crate) struct ReceiveResult {
 pub(crate) struct SendResult {
     pub local_id: String,
     pub rtp_parameters: RtpParameters,
+}
+
+pub(crate) struct HandlerConfig {
+    pub ice_parameters: IceParameters,
+    pub ice_candidates: Vec<IceCandidate>,
+    pub dtls_parameters: DtlsParameters,
+    pub listen_ip: Option<IpAddr>,
+    pub ice_servers: Vec<RTCIceServer>,
+    pub ice_transport_policy: RTCIceTransportPolicy,
 }
 
 #[derive(Default)]
@@ -230,53 +239,32 @@ pub(crate) struct Handler {
 
 impl Handler {
     pub(crate) async fn new(
-        ice_parameters: IceParameters,
-        ice_candidates: Vec<IceCandidate>,
-        dtls_parameters: DtlsParameters,
+        config: HandlerConfig,
         recv_rtp_capabilities: &RtpCapabilities,
-        listen_ip: Option<IpAddr>,
         state: Arc<Mutex<TransportState>>,
     ) -> Result<Self> {
-        Self::build(
-            ice_parameters,
-            ice_candidates,
-            dtls_parameters,
-            recv_rtp_capabilities,
-            None,
-            listen_ip,
-            state,
-        )
-        .await
+        Self::build(config, recv_rtp_capabilities, None, state).await
     }
 
     pub(crate) async fn new_send(
-        ice_parameters: IceParameters,
-        ice_candidates: Vec<IceCandidate>,
-        dtls_parameters: DtlsParameters,
+        config: HandlerConfig,
         send_rtp_capabilities: &RtpCapabilities,
         extended_rtp_capabilities: ExtendedRtpCapabilities,
-        listen_ip: Option<IpAddr>,
         state: Arc<Mutex<TransportState>>,
     ) -> Result<Self> {
         Self::build(
-            ice_parameters,
-            ice_candidates,
-            dtls_parameters,
+            config,
             send_rtp_capabilities,
             Some(extended_rtp_capabilities),
-            listen_ip,
             state,
         )
         .await
     }
 
     async fn build(
-        ice_parameters: IceParameters,
-        ice_candidates: Vec<IceCandidate>,
-        dtls_parameters: DtlsParameters,
+        config: HandlerConfig,
         capabilities: &RtpCapabilities,
         send_extended_rtp_capabilities: Option<ExtendedRtpCapabilities>,
-        listen_ip: Option<IpAddr>,
         state: Arc<Mutex<TransportState>>,
     ) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
@@ -288,10 +276,15 @@ impl Handler {
             state: Arc::clone(&state),
             tracks: Arc::clone(&tracks),
         });
-        let ip = listen_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let ip = config
+            .listen_ip
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let addr = SocketAddr::new(ip, 0);
         let pc = PeerConnectionBuilder::new()
-            .with_configuration(RTCConfigurationBuilder::new().build())
+            .with_configuration(build_rtc_configuration(
+                config.ice_servers,
+                config.ice_transport_policy,
+            ))
             .with_media_engine(media_engine)
             .with_interceptor_registry(registry)
             .with_handler(sink)
@@ -303,9 +296,9 @@ impl Handler {
         Ok(Self {
             pc,
             remote_sdp: Mutex::new(RemoteSdp::new(
-                ice_parameters,
-                ice_candidates,
-                dtls_parameters,
+                config.ice_parameters,
+                config.ice_candidates,
+                config.dtls_parameters,
             )),
             state,
             tracks,
@@ -730,4 +723,38 @@ fn normalize_send_encodings(
         .collect();
 
     (ms_encodings, webrtc_encodings)
+}
+
+fn build_rtc_configuration(
+    ice_servers: Vec<RTCIceServer>,
+    ice_transport_policy: RTCIceTransportPolicy,
+) -> RTCConfiguration {
+    RTCConfigurationBuilder::new()
+        .with_ice_servers(ice_servers)
+        .with_ice_transport_policy(ice_transport_policy)
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use webrtc::peer_connection::{RTCIceServer, RTCIceTransportPolicy};
+
+    #[test]
+    fn builds_rtc_configuration_with_ice_options() {
+        let ice_servers = vec![RTCIceServer {
+            urls: vec!["turn:127.0.0.1:3478".to_owned()],
+            username: "user".to_owned(),
+            credential: "pass".to_owned(),
+        }];
+
+        let configuration =
+            build_rtc_configuration(ice_servers.clone(), RTCIceTransportPolicy::Relay);
+
+        assert_eq!(configuration.ice_servers(), ice_servers.as_slice());
+        assert_eq!(
+            configuration.ice_transport_policy(),
+            RTCIceTransportPolicy::Relay
+        );
+    }
 }

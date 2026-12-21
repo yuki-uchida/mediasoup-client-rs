@@ -1,7 +1,7 @@
 //! Send transport.
 
 use crate::error::{Error, Result};
-use crate::handler::{ConnectCallback, Handler};
+use crate::handler::{ConnectCallback, Handler, HandlerConfig};
 use crate::ortc;
 use crate::producer::Producer;
 use crate::transport::TransportState;
@@ -16,6 +16,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::peer_connection::{RTCIceServer, RTCIceTransportPolicy};
 
 pub(crate) type ProduceFuture = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
 pub(crate) type ProduceCallback =
@@ -37,6 +38,10 @@ pub struct SendTransportOptions {
     /// When `None`, webrtc binds `0.0.0.0` and gathers candidates on all
     /// non-loopback interfaces. Set this to `127.0.0.1` for local tests.
     pub listen_ip: Option<IpAddr>,
+    /// ICE servers (STUN and TURN) used for candidate gathering.
+    pub ice_servers: Vec<RTCIceServer>,
+    /// ICE transport policy.
+    pub ice_transport_policy: RTCIceTransportPolicy,
 }
 
 impl SendTransportOptions {
@@ -53,6 +58,8 @@ impl SendTransportOptions {
             ice_candidates,
             dtls_parameters,
             listen_ip: None,
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
         }
     }
 }
@@ -93,12 +100,16 @@ impl SendTransport {
     ) -> Result<Self> {
         let state = Arc::new(Mutex::new(TransportState::New));
         let handler = Handler::new_send(
-            options.ice_parameters,
-            options.ice_candidates,
-            options.dtls_parameters,
+            HandlerConfig {
+                ice_parameters: options.ice_parameters,
+                ice_candidates: options.ice_candidates,
+                dtls_parameters: options.dtls_parameters,
+                listen_ip: options.listen_ip,
+                ice_servers: options.ice_servers,
+                ice_transport_policy: options.ice_transport_policy,
+            },
             &send_rtp_capabilities,
             extended_rtp_capabilities,
-            options.listen_ip,
             Arc::clone(&state),
         )
         .await?;

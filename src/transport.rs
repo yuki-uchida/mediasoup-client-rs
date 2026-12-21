@@ -2,7 +2,7 @@
 
 use crate::consumer::Consumer;
 use crate::error::{Error, Result};
-use crate::handler::{ConnectCallback, Handler};
+use crate::handler::{ConnectCallback, Handler, HandlerConfig};
 use crate::ortc;
 use mediasoup_types::data_structures::{DtlsParameters, IceCandidate, IceParameters};
 use mediasoup_types::rtp_parameters::{MediaKind, RtpCapabilities, RtpParameters};
@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
+use webrtc::peer_connection::{RTCIceServer, RTCIceTransportPolicy};
 
 /// Transport connection state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,10 @@ pub struct RecvTransportOptions {
     /// When `None`, webrtc binds `0.0.0.0` and gathers candidates on all
     /// non-loopback interfaces. Set this to `127.0.0.1` for local tests.
     pub listen_ip: Option<IpAddr>,
+    /// ICE servers (STUN and TURN) used for candidate gathering.
+    pub ice_servers: Vec<RTCIceServer>,
+    /// ICE transport policy.
+    pub ice_transport_policy: RTCIceTransportPolicy,
 }
 
 impl RecvTransportOptions {
@@ -60,6 +65,8 @@ impl RecvTransportOptions {
             ice_candidates,
             dtls_parameters,
             listen_ip: None,
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
         }
     }
 }
@@ -113,11 +120,15 @@ impl RecvTransport {
     ) -> Result<Self> {
         let state = Arc::new(Mutex::new(TransportState::New));
         let handler = Handler::new(
-            options.ice_parameters,
-            options.ice_candidates,
-            options.dtls_parameters,
+            HandlerConfig {
+                ice_parameters: options.ice_parameters,
+                ice_candidates: options.ice_candidates,
+                dtls_parameters: options.dtls_parameters,
+                listen_ip: options.listen_ip,
+                ice_servers: options.ice_servers,
+                ice_transport_policy: options.ice_transport_policy,
+            },
             &recv_rtp_capabilities,
-            options.listen_ip,
             Arc::clone(&state),
         )
         .await?;

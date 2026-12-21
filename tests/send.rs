@@ -8,6 +8,7 @@ use mediasoup_client_rs::mediasoup_types::rtp_parameters::{
 use mediasoup_client_rs::webrtc::media_stream::MediaStreamTrack;
 use mediasoup_client_rs::webrtc::media_stream::track_local::TrackLocal;
 use mediasoup_client_rs::webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+use mediasoup_client_rs::webrtc::peer_connection::RTCIceTransportPolicy;
 use mediasoup_client_rs::{
     Device, Error, ProduceOptions, SendTransport, SendTransportOptions, TransportState,
 };
@@ -171,6 +172,8 @@ async fn produces_audio_and_video_rtp_to_mediasoup() {
             ice_candidates: server_transport.ice_candidates().clone(),
             dtls_parameters: server_transport.dtls_parameters(),
             listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
         })
         .await
         .expect("failed to create send transport");
@@ -368,6 +371,8 @@ async fn produces_two_simulcast_layers_with_rids() {
             ice_candidates: server_transport.ice_candidates().clone(),
             dtls_parameters: server_transport.dtls_parameters(),
             listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
         })
         .await
         .expect("failed to create send transport");
