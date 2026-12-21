@@ -1,6 +1,6 @@
 use mediasoup::prelude::*;
 use mediasoup::worker::{WorkerLogLevel, WorkerSettings};
-use mediasoup_client_rs::mediasoup_types::data_structures::{ListenInfo, Protocol};
+use mediasoup_client_rs::mediasoup_types::data_structures::{DtlsState, ListenInfo, Protocol};
 use mediasoup_client_rs::mediasoup_types::rtp_parameters::{
     MediaKind, MimeTypeAudio, MimeTypeVideo, RtcpParameters, RtpCapabilities, RtpCodecCapability,
     RtpCodecParameters, RtpCodecParametersParameters, RtpEncodingParameters,
@@ -386,4 +386,120 @@ async fn consumes_audio_and_video_rtp_from_mediasoup() {
         .expect("failed to close transport");
     assert_eq!(client_transport.state(), TransportState::Closed);
     assert!(video_consumer.closed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_recv_transport_without_close_closes_server_transport() {
+    // Arrange: start a router and a mediasoup WebRtcTransport.
+    let worker_manager = WorkerManager::new();
+    let mut worker_settings = WorkerSettings::default();
+    worker_settings.log_level = WorkerLogLevel::Error;
+    worker_settings.log_tags.clear();
+    let worker = worker_manager
+        .create_worker(worker_settings)
+        .await
+        .expect("failed to create worker");
+    let router = worker
+        .create_router(RouterOptions::new(router_media_codecs()))
+        .await
+        .expect("failed to create router");
+    let router_rtp_capabilities: RtpCapabilities =
+        serde_json::from_value(serde_json::to_value(router.rtp_capabilities()).unwrap())
+            .expect("failed to convert router RTP capabilities");
+    let server_transport = router
+        .create_webrtc_transport(WebRtcTransportOptions::new(
+            WebRtcTransportListenInfos::new(ListenInfo {
+                protocol: Protocol::Udp,
+                ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                announced_address: None,
+                expose_internal_ip: false,
+                port: None,
+                port_range: None,
+                flags: None,
+                send_buffer_size: None,
+                recv_buffer_size: None,
+            }),
+        ))
+        .await
+        .expect("failed to create WebRtcTransport");
+
+    let direct_transport = router
+        .create_direct_transport(DirectTransportOptions::default())
+        .await
+        .expect("failed to create direct transport");
+    let producer = direct_transport
+        .produce(ProducerOptions::new(
+            MediaKind::Audio,
+            audio_producer_parameters(0x1111_1111),
+        ))
+        .await
+        .expect("failed to create audio producer");
+
+    let mut device = Device::new();
+    device
+        .load(router_rtp_capabilities)
+        .await
+        .expect("failed to load device");
+    let client_rtp_capabilities = device
+        .rtp_capabilities()
+        .expect("device should be loaded")
+        .clone();
+    let client_transport = device
+        .create_recv_transport(RecvTransportOptions {
+            id: server_transport.id().to_string(),
+            ice_parameters: server_transport.ice_parameters().clone(),
+            ice_candidates: server_transport.ice_candidates().clone(),
+            dtls_parameters: server_transport.dtls_parameters(),
+            listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
+        })
+        .await
+        .expect("failed to create recv transport");
+    let signaling_transport = server_transport.clone();
+    client_transport.on_connect(move |dtls_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        async move {
+            signaling_transport
+                .connect(WebRtcTransportRemoteParameters { dtls_parameters })
+                .await
+                .map_err(|error| Error::ConnectHandler(error.to_string()))
+        }
+    });
+    let server_consumer = server_transport
+        .consume(ConsumerOptions::new(producer.id(), client_rtp_capabilities))
+        .await
+        .expect("failed to create server consumer");
+
+    // Act: establish ICE and DTLS, then drop the transport without calling close().
+    let consumer = client_transport
+        .consume(ConsumeOptions {
+            id: server_consumer.id().to_string(),
+            producer_id: server_consumer.producer_id().to_string(),
+            kind: server_consumer.kind(),
+            rtp_parameters: server_consumer.rtp_parameters().clone(),
+            stream_id: None,
+        })
+        .await
+        .expect("failed to consume audio");
+    wait_for_state(&client_transport, TransportState::Connected).await;
+    assert_eq!(server_transport.dtls_state(), DtlsState::Connected);
+
+    drop(client_transport);
+
+    // Assert: the Consumer is marked closed synchronously while it is still alive.
+    assert!(consumer.closed());
+
+    // Assert: the server observes DTLS closing even while the Consumer is still alive.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if server_transport.dtls_state() == DtlsState::Closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server DTLS did not close after dropping the transport");
+    drop(consumer);
 }

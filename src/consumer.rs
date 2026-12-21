@@ -166,7 +166,11 @@ impl Consumer {
             .handler
             .pause_receiving(&self.inner.local_id)
             .await?;
-        *self.inner.state.lock().expect("consumer state lock") = ConsumerState::Paused;
+        let mut state = self.inner.state.lock().expect("consumer state lock");
+        if *state == ConsumerState::Closed {
+            return Err(Error::InvalidState("closed"));
+        }
+        *state = ConsumerState::Paused;
         Ok(())
     }
 
@@ -185,7 +189,11 @@ impl Consumer {
             .handler
             .resume_receiving(&self.inner.local_id)
             .await?;
-        *self.inner.state.lock().expect("consumer state lock") = ConsumerState::Active;
+        let mut state = self.inner.state.lock().expect("consumer state lock");
+        if *state == ConsumerState::Closed {
+            return Err(Error::InvalidState("closed"));
+        }
+        *state = ConsumerState::Active;
         Ok(())
     }
 
@@ -213,17 +221,18 @@ impl Consumer {
 
     pub(crate) async fn transport_closed(&self) {
         let _guard = self.inner.lifecycle_lock.lock().await;
-        let should_stop = {
-            let mut state = self.inner.state.lock().expect("consumer state lock");
-            if *state == ConsumerState::Closed {
-                false
-            } else {
-                *state = ConsumerState::Closed;
-                true
-            }
-        };
-        if should_stop {
+        if self.mark_closed() {
             self.stop_track().await;
+        }
+    }
+
+    pub(crate) fn mark_closed(&self) -> bool {
+        let mut state = self.inner.state.lock().expect("consumer state lock");
+        if *state == ConsumerState::Closed {
+            false
+        } else {
+            *state = ConsumerState::Closed;
+            true
         }
     }
 

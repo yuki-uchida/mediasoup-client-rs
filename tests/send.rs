@@ -1,6 +1,6 @@
 use mediasoup::prelude::*;
 use mediasoup::worker::{WorkerLogLevel, WorkerSettings};
-use mediasoup_client_rs::mediasoup_types::data_structures::{ListenInfo, Protocol};
+use mediasoup_client_rs::mediasoup_types::data_structures::{DtlsState, ListenInfo, Protocol};
 use mediasoup_client_rs::mediasoup_types::rtp_parameters::{
     MediaKind, MimeTypeAudio, MimeTypeVideo, RtpCapabilities, RtpCodecCapability,
     RtpCodecParametersParameters, RtpEncodingParameters,
@@ -494,4 +494,68 @@ async fn produces_two_simulcast_layers_with_rids() {
         .close()
         .await
         .expect("failed to close transport");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_send_transport_without_close_closes_server_transport() {
+    // Arrange: start a router and a mediasoup WebRtcTransport.
+    let router = create_router().await;
+    let server_transport = create_server_transport(&router).await;
+    let router_rtp_capabilities: RtpCapabilities =
+        serde_json::from_value(serde_json::to_value(router.rtp_capabilities()).unwrap())
+            .expect("failed to convert router RTP capabilities");
+    let mut device = Device::new();
+    device
+        .load(router_rtp_capabilities)
+        .await
+        .expect("failed to load device");
+    let client_transport = device
+        .create_send_transport(SendTransportOptions {
+            id: server_transport.id().to_string(),
+            ice_parameters: server_transport.ice_parameters().clone(),
+            ice_candidates: server_transport.ice_candidates().clone(),
+            dtls_parameters: server_transport.dtls_parameters(),
+            listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
+        })
+        .await
+        .expect("failed to create send transport");
+    let signaling_transport = server_transport.clone();
+    client_transport.on_connect(move |dtls_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        async move {
+            signaling_transport
+                .connect(WebRtcTransportRemoteParameters { dtls_parameters })
+                .await
+                .map_err(|error| Error::ConnectHandler(error.to_string()))
+        }
+    });
+    client_transport.on_produce(|_, _| async { Ok("producer-1".to_owned()) });
+
+    // Act: establish ICE and DTLS, then drop the transport without calling close().
+    let producer = client_transport
+        .produce(ProduceOptions::new(audio_track()))
+        .await
+        .expect("failed to produce audio");
+    wait_for_state(&client_transport, TransportState::Connected).await;
+    assert_eq!(server_transport.dtls_state(), DtlsState::Connected);
+
+    drop(client_transport);
+
+    // Assert: the Producer is marked closed synchronously while it is still alive.
+    assert!(producer.closed());
+
+    // Assert: the server observes DTLS closing even while the Producer is still alive.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if server_transport.dtls_state() == DtlsState::Closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("server DTLS did not close after dropping the transport");
+    drop(producer);
 }

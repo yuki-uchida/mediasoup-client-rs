@@ -225,6 +225,20 @@ impl SendTransport {
     }
 }
 
+impl Drop for SendTransport {
+    fn drop(&mut self) {
+        // Dropping the transport closes the shared PeerConnection even if Producers outlive it.
+        self.handler.close_on_drop();
+        let producers: Vec<Producer> = {
+            let producers = self.producers.lock().expect("producers lock");
+            producers.values().cloned().collect()
+        };
+        for producer in producers {
+            producer.mark_closed();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -32,6 +32,7 @@ use webrtc::peer_connection::{
     RTCPeerConnectionState, RTCSessionDescription, Registry, register_default_interceptors,
 };
 use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit, RtpTransceiver};
+use webrtc::runtime::{Runtime, default_runtime};
 
 pub(crate) type ConnectFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 pub(crate) type ConnectCallback = Arc<dyn Fn(DtlsParameters) -> ConnectFuture + Send + Sync>;
@@ -232,6 +233,7 @@ pub(crate) async fn get_native_rtp_capabilities() -> Result<RtpCapabilities> {
 
 pub(crate) struct Handler {
     pc: Arc<dyn PeerConnection>,
+    runtime: Arc<dyn Runtime>,
     remote_sdp: Mutex<RemoteSdp>,
     state: Arc<Mutex<TransportState>>,
     tracks: Arc<Mutex<TrackRegistry>>,
@@ -285,6 +287,11 @@ impl Handler {
             .listen_ip
             .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let addr = SocketAddr::new(ip, 0);
+        let runtime = default_runtime().ok_or_else(|| {
+            Error::WebRtc(webrtc::error::Error::Other(
+                "no async runtime found".to_owned(),
+            ))
+        })?;
         let pc = PeerConnectionBuilder::new()
             .with_configuration(build_rtc_configuration(
                 config.ice_servers,
@@ -294,12 +301,14 @@ impl Handler {
             .with_interceptor_registry(registry)
             .with_handler(sink)
             .with_udp_addrs(vec![addr])
+            .with_runtime(Arc::clone(&runtime))
             .build()
             .await?;
         let pc: Arc<dyn PeerConnection> = Arc::new(pc);
 
         Ok(Self {
             pc,
+            runtime,
             remote_sdp: Mutex::new(RemoteSdp::new(
                 config.ice_parameters,
                 config.ice_candidates,
@@ -597,6 +606,28 @@ impl Handler {
         self.tracks.lock().expect("track registry lock").close();
         self.pc.close().await?;
         Ok(())
+    }
+
+    /// Closes the shared PeerConnection from `Drop` even if Consumers or
+    /// Producers outlive the Transport. The transport also marks those handles
+    /// closed synchronously; their tracks are not stopped here because closing
+    /// the PeerConnection releases them.
+    pub(crate) fn close_on_drop(&self) {
+        if self.is_closed() {
+            return;
+        }
+        *self.state.lock().expect("transport state lock") = TransportState::Closed;
+        self.tracks.lock().expect("track registry lock").close();
+        let pc = Arc::clone(&self.pc);
+        // `Drop` cannot await, so run the async close on the runtime's reactor
+        // pool, which also works when the transport is dropped outside an
+        // ambient executor.
+        let _ = self.runtime.spawn_reactor(
+            1,
+            Box::pin(async move {
+                let _ = pc.close().await;
+            }),
+        );
     }
 
     async fn setup_transport(&self, local_sdp: &str, forced_role: Option<DtlsRole>) -> Result<()> {

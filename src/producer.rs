@@ -124,7 +124,11 @@ impl Producer {
             .pause_sending(&self.inner.local_id)
             .await?;
         self.inner.track.set_enabled(false).await;
-        *self.inner.state.lock().expect("producer state lock") = ProducerState::Paused;
+        let mut state = self.inner.state.lock().expect("producer state lock");
+        if *state == ProducerState::Closed {
+            return Err(Error::InvalidState("closed"));
+        }
+        *state = ProducerState::Paused;
         Ok(())
     }
 
@@ -144,7 +148,11 @@ impl Producer {
             .resume_sending(&self.inner.local_id)
             .await?;
         self.inner.track.set_enabled(true).await;
-        *self.inner.state.lock().expect("producer state lock") = ProducerState::Active;
+        let mut state = self.inner.state.lock().expect("producer state lock");
+        if *state == ProducerState::Closed {
+            return Err(Error::InvalidState("closed"));
+        }
+        *state = ProducerState::Active;
         Ok(())
     }
 
@@ -168,17 +176,18 @@ impl Producer {
 
     pub(crate) async fn transport_closed(&self) {
         let _guard = self.inner.lifecycle_lock.lock().await;
-        let should_stop = {
-            let mut state = self.inner.state.lock().expect("producer state lock");
-            if *state == ProducerState::Closed {
-                false
-            } else {
-                *state = ProducerState::Closed;
-                true
-            }
-        };
-        if should_stop {
+        if self.mark_closed() {
             self.inner.track.stop().await;
+        }
+    }
+
+    pub(crate) fn mark_closed(&self) -> bool {
+        let mut state = self.inner.state.lock().expect("producer state lock");
+        if *state == ProducerState::Closed {
+            false
+        } else {
+            *state = ProducerState::Closed;
+            true
         }
     }
 }

@@ -223,6 +223,20 @@ impl RecvTransport {
     }
 }
 
+impl Drop for RecvTransport {
+    fn drop(&mut self) {
+        // Dropping the transport closes the shared PeerConnection even if Consumers outlive it.
+        self.handler.close_on_drop();
+        let consumers: Vec<Consumer> = {
+            let consumers = self.consumers.lock().expect("consumers lock");
+            consumers.values().cloned().collect()
+        };
+        for consumer in consumers {
+            consumer.mark_closed();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
