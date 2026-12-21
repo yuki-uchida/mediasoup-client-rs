@@ -987,3 +987,151 @@ async fn dropping_send_transport_without_close_closes_server_transport() {
     .expect("server DTLS did not close after dropping the transport");
     drop(producer);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closes_video_producer_and_produces_video_again() {
+    // Arrange: start a router and a WebRtcTransport for the sending client.
+    let router = create_router().await;
+    let server_transport = create_server_transport(&router).await;
+    let router_rtp_capabilities: RtpCapabilities =
+        serde_json::from_value(serde_json::to_value(router.rtp_capabilities()).unwrap())
+            .expect("failed to convert router RTP capabilities");
+
+    let mut device = Device::new();
+    device
+        .load(router_rtp_capabilities)
+        .await
+        .expect("failed to load device");
+    let client_transport = device
+        .create_send_transport(SendTransportOptions {
+            id: server_transport.id().to_string(),
+            ice_parameters: server_transport.ice_parameters().clone(),
+            ice_candidates: server_transport.ice_candidates().clone(),
+            dtls_parameters: server_transport.dtls_parameters(),
+            listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
+        })
+        .await
+        .expect("failed to create send transport");
+
+    let signaling_transport = server_transport.clone();
+    client_transport.on_connect(move |dtls_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        async move {
+            signaling_transport
+                .connect(WebRtcTransportRemoteParameters { dtls_parameters })
+                .await
+                .map_err(|error| Error::ConnectHandler(error.to_string()))
+        }
+    });
+
+    let server_producers: Arc<Mutex<HashMap<String, Producer>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let signaling_transport = server_transport.clone();
+    let signaling_producers = Arc::clone(&server_producers);
+    client_transport.on_produce(move |kind, rtp_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        let signaling_producers = Arc::clone(&signaling_producers);
+        async move {
+            let producer = signaling_transport
+                .produce(ProducerOptions::new(kind, rtp_parameters))
+                .await
+                .map_err(|error| Error::ProduceHandler(error.to_string()))?;
+            let id = producer.id().to_string();
+            signaling_producers
+                .lock()
+                .expect("server producers lock")
+                .insert(id.clone(), producer);
+            Ok(id)
+        }
+    });
+
+    // Act: produce audio and video, then close the video Producer.
+    let audio_producer = client_transport
+        .produce(ProduceOptions::new(audio_track()))
+        .await
+        .expect("failed to produce audio");
+    let video_producer = client_transport
+        .produce(ProduceOptions::new(video_track()))
+        .await
+        .expect("failed to produce video");
+    wait_for_state(&client_transport, TransportState::Connected).await;
+
+    video_producer
+        .close()
+        .await
+        .expect("failed to close video producer");
+    assert!(video_producer.closed());
+
+    // Act: produce video again after closing the second media section.
+    let second_video_track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+        "stream-video-2".to_owned(),
+        "track-video-2".to_owned(),
+        "video".to_owned(),
+        RtpCodecKind::Video,
+        vec![],
+    )));
+    let second_video_producer = client_transport
+        .produce(ProduceOptions::new(second_video_track.clone()))
+        .await
+        .expect("failed to produce video after closing video producer");
+    let second_server_producer = server_producers
+        .lock()
+        .expect("server producers lock")
+        .get(second_video_producer.id())
+        .cloned()
+        .expect("second video producer should exist on server");
+
+    // Arrange: consume the second video Producer on a DirectTransport to observe RTP.
+    let direct_transport = router
+        .create_direct_transport(DirectTransportOptions::default())
+        .await
+        .expect("failed to create direct transport");
+    let client_rtp_capabilities = device
+        .rtp_capabilities()
+        .expect("device should be loaded")
+        .clone();
+    let second_server_consumer = direct_transport
+        .consume(ConsumerOptions::new(
+            second_server_producer.id(),
+            client_rtp_capabilities,
+        ))
+        .await
+        .expect("failed to create server video consumer");
+    let (video_tx, mut video_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let _video_handler = second_server_consumer.on_rtp(move |packet| {
+        let _ = video_tx.send(packet.to_vec());
+    });
+
+    let second_parameters = second_video_producer.rtp_parameters();
+    let second_ssrc = second_parameters.encodings[0].ssrc.unwrap();
+    let second_payload_type = second_parameters.codecs[0].payload_type();
+    let payload = b"\x67second-video-payload";
+    for index in 0..20_u16 {
+        second_video_track
+            .write_rtp(rtp_packet(
+                second_payload_type,
+                index,
+                u32::from(index) * 3000,
+                second_ssrc,
+                payload,
+            ))
+            .await
+            .expect("failed to write second video RTP");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Assert: RTP from the new video Producer reaches the server.
+    let received = timeout(Duration::from_secs(10), video_rx.recv())
+        .await
+        .expect("second video packet timeout")
+        .expect("second video packet channel closed");
+    assert_contains_payload(&received, payload);
+
+    assert!(!audio_producer.closed());
+    client_transport
+        .close()
+        .await
+        .expect("failed to close transport");
+}

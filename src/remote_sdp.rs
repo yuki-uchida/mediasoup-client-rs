@@ -168,6 +168,8 @@ impl RemoteOfferMediaSection {
         self.port = 0;
         self.ice_ufrag = None;
         self.ice_pwd = None;
+        // Payload type 0 marks the closed section without rtpmap lines.
+        self.payloads = vec![0];
         self.rtp.clear();
         self.fmtp.clear();
         self.rtcp_fb.clear();
@@ -363,6 +365,8 @@ impl RemoteAnswerMediaSection {
         self.port = 0;
         self.ice_ufrag = None;
         self.ice_pwd = None;
+        // Payload type 0 marks the closed section without rtpmap lines.
+        self.payloads = vec![0];
         self.rtp.clear();
         self.fmtp.clear();
         self.rtcp_fb.clear();
@@ -857,6 +861,11 @@ mod tests {
         );
         assert!(remote_sdp.has_mid("1"));
         assert!(remote_sdp.close_media_section("1").unwrap());
+        assert!(
+            remote_sdp
+                .get_sdp()
+                .contains("m=video 0 UDP/TLS/RTP/SAVPF 0\r\n")
+        );
         remote_sdp.receive(
             "2",
             MediaKind::Video,
@@ -907,5 +916,36 @@ mod tests {
         assert!(remote_sdp.get_sdp().contains("a=recvonly\r\n"));
         assert!(!remote_sdp.close_media_section("0").unwrap());
         assert!(remote_sdp.get_sdp().contains("a=inactive\r\n"));
+    }
+
+    #[test]
+    fn closes_second_answer_media_section_with_payload_type_zero() {
+        let mut remote_sdp = RemoteSdp::new(ice_parameters(), vec![], dtls_parameters());
+        let audio_offer = OfferMediaSectionInfo {
+            mid: "0".to_owned(),
+            kind: MediaKind::Audio,
+            extmap_uris: vec![],
+            extmap_allow_mixed: false,
+            simulcast: None,
+            cname: Some("audio-cname".to_owned()),
+            msid: Some("stream audio".to_owned()),
+        };
+        let video_offer = OfferMediaSectionInfo {
+            mid: "1".to_owned(),
+            kind: MediaKind::Video,
+            extmap_uris: vec![],
+            extmap_allow_mixed: false,
+            simulcast: None,
+            cname: Some("video-cname".to_owned()),
+            msid: Some("stream video".to_owned()),
+        };
+        remote_sdp.send(&audio_offer, &opus_parameters()).unwrap();
+        remote_sdp.send(&video_offer, &video_parameters()).unwrap();
+
+        assert!(remote_sdp.close_media_section("1").unwrap());
+
+        let sdp = remote_sdp.get_sdp();
+        assert!(sdp.contains("m=video 0 UDP/TLS/RTP/SAVPF 0\r\n"));
+        assert!(!sdp.contains("m=video 0 UDP/TLS/RTP/SAVPF 102\r\n"));
     }
 }
