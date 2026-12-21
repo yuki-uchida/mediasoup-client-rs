@@ -18,6 +18,7 @@ use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::{NonZeroU8, NonZeroU32};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -489,6 +490,186 @@ async fn produces_two_simulcast_layers_with_rids() {
     .await
     .expect("simulcast RTP did not reach both layers");
     assert_eq!(stats.len(), 2);
+
+    client_transport
+        .close()
+        .await
+        .expect("failed to close transport");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switches_simulcast_consumer_to_preferred_spatial_layer() {
+    // Arrange: start a router, a server WebRtcTransport and a sending client transport.
+    let router = create_router().await;
+    let server_transport = create_server_transport(&router).await;
+    let router_rtp_capabilities: RtpCapabilities =
+        serde_json::from_value(serde_json::to_value(router.rtp_capabilities()).unwrap())
+            .expect("failed to convert router RTP capabilities");
+
+    let mut device = Device::new();
+    device
+        .load(router_rtp_capabilities)
+        .await
+        .expect("failed to load device");
+    let client_rtp_capabilities = device
+        .rtp_capabilities()
+        .expect("device should be loaded")
+        .clone();
+    let client_transport = device
+        .create_send_transport(SendTransportOptions {
+            id: server_transport.id().to_string(),
+            ice_parameters: server_transport.ice_parameters().clone(),
+            ice_candidates: server_transport.ice_candidates().clone(),
+            dtls_parameters: server_transport.dtls_parameters(),
+            listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
+        })
+        .await
+        .expect("failed to create send transport");
+
+    let signaling_transport = server_transport.clone();
+    client_transport.on_connect(move |dtls_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        async move {
+            signaling_transport
+                .connect(WebRtcTransportRemoteParameters { dtls_parameters })
+                .await
+                .map_err(|error| Error::ConnectHandler(error.to_string()))
+        }
+    });
+
+    let server_producers: Arc<Mutex<HashMap<String, Producer>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let signaling_transport = server_transport.clone();
+    let signaling_producers = Arc::clone(&server_producers);
+    client_transport.on_produce(move |kind, rtp_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        let signaling_producers = Arc::clone(&signaling_producers);
+        async move {
+            let producer = signaling_transport
+                .produce(ProducerOptions::new(kind, rtp_parameters))
+                .await
+                .map_err(|error| Error::ProduceHandler(error.to_string()))?;
+            let id = producer.id().to_string();
+            signaling_producers
+                .lock()
+                .expect("server producers lock")
+                .insert(id.clone(), producer);
+            Ok(id)
+        }
+    });
+
+    let video_track = video_track();
+    let video_producer = client_transport
+        .produce(ProduceOptions {
+            track: video_track.clone(),
+            encodings: vec![
+                RtpEncodingParameters {
+                    rid: Some("r0".to_owned()),
+                    ..Default::default()
+                },
+                RtpEncodingParameters {
+                    rid: Some("r1".to_owned()),
+                    ..Default::default()
+                },
+            ],
+        })
+        .await
+        .expect("failed to produce simulcast video");
+    wait_for_state(&client_transport, TransportState::Connected).await;
+    let server_producer = server_producers
+        .lock()
+        .expect("server producers lock")
+        .get(video_producer.id())
+        .cloned()
+        .expect("simulcast producer should exist on server");
+
+    // Arrange: consume the simulcast Producer starting at spatial layer 0.
+    let direct_transport = router
+        .create_direct_transport(DirectTransportOptions::default())
+        .await
+        .expect("failed to create direct transport");
+    let mut consumer_options = ConsumerOptions::new(server_producer.id(), client_rtp_capabilities);
+    consumer_options.preferred_layers = Some(ConsumerLayers {
+        spatial_layer: 0,
+        temporal_layer: None,
+    });
+    let consumer = direct_transport
+        .consume(consumer_options)
+        .await
+        .expect("failed to create server consumer");
+
+    let payload_type = video_producer.rtp_parameters().codecs[0].payload_type();
+    let encodings = video_producer.rtp_parameters().encodings.clone();
+    let ssrc_r0 = encodings[0].ssrc.expect("r0 ssrc");
+    let ssrc_r1 = encodings[1].ssrc.expect("r1 ssrc");
+    let payload = b"\x67simulcast-sps-payload";
+    let stop = Arc::new(AtomicBool::new(false));
+    let send_task = {
+        let video_track = video_track.clone();
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut index = 0_u16;
+            while !stop.load(Ordering::SeqCst) {
+                for ssrc in [ssrc_r0, ssrc_r1] {
+                    video_track
+                        .write_rtp(rtp_packet(
+                            payload_type,
+                            index,
+                            u32::from(index) * 3000,
+                            ssrc,
+                            payload,
+                        ))
+                        .await
+                        .expect("failed to write simulcast RTP");
+                }
+                index = index.wrapping_add(1);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+
+    // Assert: the Consumer starts at spatial layer 0.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if consumer
+                .current_layers()
+                .is_some_and(|layers| layers.spatial_layer == 0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("consumer did not start at spatial layer 0");
+
+    // Act: request the high spatial layer.
+    consumer
+        .set_preferred_layers(ConsumerLayers {
+            spatial_layer: 1,
+            temporal_layer: None,
+        })
+        .await
+        .expect("failed to set preferred layers");
+
+    // Assert: the Consumer switches to spatial layer 1.
+    let switched = timeout(Duration::from_secs(10), async {
+        loop {
+            if consumer
+                .current_layers()
+                .is_some_and(|layers| layers.spatial_layer == 1)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    stop.store(true, Ordering::SeqCst);
+    let _ = send_task.await;
+    switched.expect("consumer did not switch to spatial layer 1");
 
     client_transport
         .close()

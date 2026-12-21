@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures::channel::oneshot;
 use mediasoup_types::data_structures::{DtlsParameters, DtlsRole, IceCandidate, IceParameters};
 use mediasoup_types::rtp_parameters::{
-    MediaKind, RtpCapabilities, RtpEncodingParameters, RtpParameters,
+    MediaKind, RtpCapabilities, RtpCodecParameters, RtpEncodingParameters, RtpParameters,
 };
 use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
@@ -419,10 +419,15 @@ impl Handler {
             ortc::get_sending_remote_rtp_parameters(kind, extended);
         sending_remote_rtp_parameters.codecs =
             ortc::reduce_codecs(sending_remote_rtp_parameters.codecs)?;
+        let selected_codec = sending_rtp_parameters
+            .codecs
+            .first()
+            .ok_or_else(|| Error::RtpParameters("no matching codec found".to_owned()))?;
+        let webrtc_codec = to_webrtc_codec(selected_codec);
 
         let track_media = track.track().await;
         let (ms_encodings, webrtc_encodings) =
-            normalize_send_encodings(encodings, track_media.codings());
+            normalize_send_encodings(encodings, track_media.codings(), webrtc_codec);
         let init = RTCRtpTransceiverInit {
             direction: RTCRtpTransceiverDirection::Sendonly,
             streams: Vec::new(),
@@ -686,6 +691,7 @@ fn msid_stream_id(rtp_parameters: &RtpParameters) -> Option<String> {
 fn normalize_send_encodings(
     encodings: Vec<RtpEncodingParameters>,
     track_codings: &[WebRtcEncodingParameters],
+    codec: RTCRtpCodec,
 ) -> (Vec<RtpEncodingParameters>, Vec<WebRtcEncodingParameters>) {
     let mut ms_encodings = if encodings.is_empty() {
         if track_codings.is_empty() {
@@ -756,7 +762,7 @@ fn normalize_send_encodings(
                 fec: None,
             },
             active: true,
-            codec: RTCRtpCodec::default(),
+            codec: codec.clone(),
             max_bitrate: encoding
                 .max_bitrate
                 .map(|bitrate| bitrate.min(u64::from(u32::MAX)) as u32)
@@ -767,6 +773,31 @@ fn normalize_send_encodings(
         .collect();
 
     (ms_encodings, webrtc_encodings)
+}
+
+fn to_webrtc_codec(codec: &RtpCodecParameters) -> RTCRtpCodec {
+    let channels = match codec {
+        RtpCodecParameters::Audio { channels, .. } => u16::from(channels.get()),
+        RtpCodecParameters::Video { .. } => 0,
+    };
+    let rtcp_feedback = codec
+        .rtcp_feedback()
+        .iter()
+        .map(|feedback| {
+            let (typ, parameter) = feedback.as_type_parameter();
+            RTCPFeedback {
+                typ: typ.to_owned(),
+                parameter: parameter.to_owned(),
+            }
+        })
+        .collect();
+    RTCRtpCodec {
+        mime_type: ortc::codec_parameters_mime_string(codec).to_owned(),
+        clock_rate: ortc::codec_parameters_clock_rate(codec),
+        channels,
+        sdp_fmtp_line: format_parameters(codec.parameters()),
+        rtcp_feedback,
+    }
 }
 
 fn build_rtc_configuration(
