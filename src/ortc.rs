@@ -565,18 +565,39 @@ fn get_sending_rtp_parameters_inner(
     rtp_parameters
 }
 
-/// Keeps the first media codec and its RTX codec when present.
-pub(crate) fn reduce_codecs(codecs: Vec<RtpCodecParameters>) -> Result<Vec<RtpCodecParameters>> {
-    let Some(first) = codecs.first().cloned() else {
-        return Err(Error::RtpParameters("no matching codec found".to_owned()));
+/// Reduces codecs to the one matching `cap_codec`, or the first one when no
+/// capability codec is given. The returned list includes the RTX codec when
+/// present.
+pub(crate) fn reduce_codecs(
+    codecs: Vec<RtpCodecParameters>,
+    cap_codec: Option<&RtpCodecCapability>,
+) -> Result<Vec<RtpCodecParameters>> {
+    let Some(cap_codec) = cap_codec else {
+        let Some(first) = codecs.first().cloned() else {
+            return Err(Error::RtpParameters("no matching codec found".to_owned()));
+        };
+        let mut reduced = vec![first];
+        if let Some(second) = codecs.get(1)
+            && second.is_rtx()
+        {
+            reduced.push(second.clone());
+        }
+        return Ok(reduced);
     };
-    let mut reduced = vec![first];
-    if let Some(second) = codecs.get(1)
-        && second.is_rtx()
-    {
-        reduced.push(second.clone());
+
+    for (index, codec) in codecs.iter().enumerate() {
+        if !match_codec_parameters_with_capability(codec, cap_codec) {
+            continue;
+        }
+        let mut reduced = vec![codec.clone()];
+        if let Some(rtx) = codecs.get(index + 1)
+            && rtx.is_rtx()
+        {
+            reduced.push(rtx.clone());
+        }
+        return Ok(reduced);
     }
-    Ok(reduced)
+    Err(Error::RtpParameters("no matching codec found".to_owned()))
 }
 
 /// Whether the given RTP parameters can be received with the given RTP
@@ -616,88 +637,127 @@ fn match_codecs(
         return false;
     }
 
-    match a_mime.as_str() {
-        "video/h264" if strict => {
-            let a_packetization_mode =
-                parameter_u32(codec_capability_parameters(a_codec), "packetization-mode")
-                    .unwrap_or(0);
-            let b_packetization_mode =
-                parameter_u32(codec_capability_parameters(b_codec), "packetization-mode")
-                    .unwrap_or(0);
-            if a_packetization_mode != b_packetization_mode {
-                return false;
+    if strict {
+        match a_mime.as_str() {
+            "video/h264" => {
+                let Some(selected_profile) = match_h264_strict(
+                    codec_capability_parameters(a_codec),
+                    codec_capability_parameters(b_codec),
+                ) else {
+                    return false;
+                };
+                if modify {
+                    if let Some(value) = selected_profile {
+                        codec_capability_parameters_mut(a_codec)
+                            .insert("profile-level-id", value.clone());
+                        codec_capability_parameters_mut(b_codec).insert("profile-level-id", value);
+                    } else {
+                        remove_parameter(
+                            codec_capability_parameters_mut(a_codec),
+                            "profile-level-id",
+                        );
+                        remove_parameter(
+                            codec_capability_parameters_mut(b_codec),
+                            "profile-level-id",
+                        );
+                    }
+                }
             }
-
-            let a_profile = parameter_str(codec_capability_parameters(a_codec), "profile-level-id")
-                .map(str::to_owned);
-            let b_profile = parameter_str(codec_capability_parameters(b_codec), "profile-level-id")
-                .map(str::to_owned);
-            if h264_profile_level_id::is_same_profile(a_profile.as_deref(), b_profile.as_deref())
-                .is_none()
+            "video/vp9"
+                if !match_vp9_strict(
+                    codec_capability_parameters(a_codec),
+                    codec_capability_parameters(b_codec),
+                ) =>
             {
                 return false;
             }
-
-            let a_level_asymmetry = parameter_u32(
-                codec_capability_parameters(a_codec),
-                "level-asymmetry-allowed",
-            )
-            .unwrap_or(0)
-                == 1;
-            let b_level_asymmetry = parameter_u32(
-                codec_capability_parameters(b_codec),
-                "level-asymmetry-allowed",
-            )
-            .unwrap_or(0)
-                == 1;
-
-            let parse_profile = |value: Option<&str>| -> Option<ProfileLevelId> {
-                match value {
-                    Some(value) => value.parse::<ProfileLevelId>().ok(),
-                    None => None,
-                }
-            };
-            let a_profile_id = parse_profile(a_profile.as_deref());
-            let b_profile_id = parse_profile(b_profile.as_deref());
-            if (a_profile.is_some() && a_profile_id.is_none())
-                || (b_profile.is_some() && b_profile_id.is_none())
-            {
-                return false;
-            }
-            let selected = match h264_profile_level_id::generate_profile_level_id_for_answer(
-                a_profile_id,
-                a_level_asymmetry,
-                b_profile_id,
-                b_level_asymmetry,
-            ) {
-                Ok(selected) => selected,
-                Err(_) => return false,
-            };
-            if modify {
-                if a_profile.is_some() && b_profile.is_some() {
-                    let value = selected.to_string();
-                    codec_capability_parameters_mut(a_codec)
-                        .insert("profile-level-id", value.clone());
-                    codec_capability_parameters_mut(b_codec).insert("profile-level-id", value);
-                } else {
-                    remove_parameter(codec_capability_parameters_mut(a_codec), "profile-level-id");
-                    remove_parameter(codec_capability_parameters_mut(b_codec), "profile-level-id");
-                }
-            }
+            _ => {}
         }
-        "video/vp9" if strict => {
-            let a_profile_id =
-                parameter_u32(codec_capability_parameters(a_codec), "profile-id").unwrap_or(0);
-            let b_profile_id =
-                parameter_u32(codec_capability_parameters(b_codec), "profile-id").unwrap_or(0);
-            if a_profile_id != b_profile_id {
-                return false;
-            }
-        }
-        _ => {}
     }
 
     true
+}
+
+fn match_codec_parameters_with_capability(
+    codec: &RtpCodecParameters,
+    cap_codec: &RtpCodecCapability,
+) -> bool {
+    let codec_mime = codec_parameters_mime_string(codec).to_ascii_lowercase();
+    let cap_mime = codec_capability_mime_string(cap_codec).to_ascii_lowercase();
+    if codec_mime != cap_mime {
+        return false;
+    }
+    if codec_parameters_clock_rate(codec) != codec_capability_clock_rate(cap_codec) {
+        return false;
+    }
+    if codec_parameters_channels(codec) != codec_capability_channels(cap_codec) {
+        return false;
+    }
+
+    match codec_mime.as_str() {
+        "video/h264" => match_h264_strict(
+            codec_parameters_parameters(codec),
+            codec_capability_parameters(cap_codec),
+        )
+        .is_some(),
+        "video/vp9" => match_vp9_strict(
+            codec_parameters_parameters(codec),
+            codec_capability_parameters(cap_codec),
+        ),
+        _ => true,
+    }
+}
+
+fn match_h264_strict(
+    a_parameters: &RtpCodecParametersParameters,
+    b_parameters: &RtpCodecParametersParameters,
+) -> Option<Option<String>> {
+    let a_packetization_mode = parameter_u32(a_parameters, "packetization-mode").unwrap_or(0);
+    let b_packetization_mode = parameter_u32(b_parameters, "packetization-mode").unwrap_or(0);
+    if a_packetization_mode != b_packetization_mode {
+        return None;
+    }
+
+    let a_profile = parameter_str(a_parameters, "profile-level-id").map(str::to_owned);
+    let b_profile = parameter_str(b_parameters, "profile-level-id").map(str::to_owned);
+    h264_profile_level_id::is_same_profile(a_profile.as_deref(), b_profile.as_deref())?;
+
+    let a_level_asymmetry =
+        parameter_u32(a_parameters, "level-asymmetry-allowed").unwrap_or(0) == 1;
+    let b_level_asymmetry =
+        parameter_u32(b_parameters, "level-asymmetry-allowed").unwrap_or(0) == 1;
+
+    let parse_profile = |value: Option<&str>| -> Option<ProfileLevelId> {
+        value.and_then(|value| value.parse::<ProfileLevelId>().ok())
+    };
+    let a_profile_id = parse_profile(a_profile.as_deref());
+    let b_profile_id = parse_profile(b_profile.as_deref());
+    if (a_profile.is_some() && a_profile_id.is_none())
+        || (b_profile.is_some() && b_profile_id.is_none())
+    {
+        return None;
+    }
+    let selected = h264_profile_level_id::generate_profile_level_id_for_answer(
+        a_profile_id,
+        a_level_asymmetry,
+        b_profile_id,
+        b_level_asymmetry,
+    )
+    .ok()?;
+
+    if a_profile.is_some() && b_profile.is_some() {
+        Some(Some(selected.to_string()))
+    } else {
+        Some(None)
+    }
+}
+
+fn match_vp9_strict(
+    a_parameters: &RtpCodecParametersParameters,
+    b_parameters: &RtpCodecParametersParameters,
+) -> bool {
+    parameter_u32(a_parameters, "profile-id").unwrap_or(0)
+        == parameter_u32(b_parameters, "profile-id").unwrap_or(0)
 }
 
 fn match_header_extensions(a_ext: &RtpHeaderExtension, b_ext: &RtpHeaderExtension) -> bool {

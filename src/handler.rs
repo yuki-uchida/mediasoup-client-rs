@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use futures::channel::oneshot;
 use mediasoup_types::data_structures::{DtlsParameters, DtlsRole, IceCandidate, IceParameters};
 use mediasoup_types::rtp_parameters::{
-    MediaKind, RtpCapabilities, RtpCodecParameters, RtpEncodingParameters, RtpParameters,
+    MediaKind, RtpCapabilities, RtpCodecCapability, RtpCodecParameters, RtpEncodingParameters,
+    RtpParameters,
 };
 use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
@@ -403,6 +404,7 @@ impl Handler {
         kind: MediaKind,
         track: Arc<dyn TrackLocal>,
         encodings: Vec<RtpEncodingParameters>,
+        codec: Option<&RtpCodecCapability>,
     ) -> Result<SendResult> {
         let _guard = self.op_lock.lock().await;
         if self.is_closed() {
@@ -414,11 +416,11 @@ impl Handler {
             .ok_or(Error::Unsupported("not a sending transport"))?;
 
         let mut sending_rtp_parameters = ortc::get_sending_rtp_parameters(kind, extended);
-        sending_rtp_parameters.codecs = ortc::reduce_codecs(sending_rtp_parameters.codecs)?;
+        sending_rtp_parameters.codecs = ortc::reduce_codecs(sending_rtp_parameters.codecs, codec)?;
         let mut sending_remote_rtp_parameters =
             ortc::get_sending_remote_rtp_parameters(kind, extended);
         sending_remote_rtp_parameters.codecs =
-            ortc::reduce_codecs(sending_remote_rtp_parameters.codecs)?;
+            ortc::reduce_codecs(sending_remote_rtp_parameters.codecs, codec)?;
         let selected_codec = sending_rtp_parameters
             .codecs
             .first()
@@ -968,7 +970,7 @@ mod tests {
             vec![],
         )));
         let send = handler
-            .send(MediaKind::Audio, Arc::clone(&track), Vec::new())
+            .send(MediaKind::Audio, Arc::clone(&track), Vec::new(), None)
             .await
             .expect("failed to send media");
         let producer = Producer::new(ProducerInit {

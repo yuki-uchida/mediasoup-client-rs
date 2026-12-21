@@ -7,7 +7,7 @@ use crate::producer::{Producer, ProducerInit};
 use crate::transport::TransportState;
 use mediasoup_types::data_structures::{DtlsParameters, IceCandidate, IceParameters};
 use mediasoup_types::rtp_parameters::{
-    MediaKind, RtpCapabilities, RtpEncodingParameters, RtpParameters,
+    MediaKind, RtpCapabilities, RtpCodecCapability, RtpEncodingParameters, RtpParameters,
 };
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use std::collections::HashMap;
@@ -70,6 +70,9 @@ pub struct ProduceOptions {
     pub track: Arc<dyn TrackLocal>,
     /// RTP encodings for signaling. Multiple encodings select simulcast.
     pub encodings: Vec<RtpEncodingParameters>,
+    /// Codec capability to produce with. When `None`, the first matching codec
+    /// is used.
+    pub codec: Option<RtpCodecCapability>,
 }
 
 impl ProduceOptions {
@@ -78,6 +81,7 @@ impl ProduceOptions {
         Self {
             track,
             encodings: Vec::new(),
+            codec: None,
         }
     }
 }
@@ -183,7 +187,12 @@ impl SendTransport {
 
         let send_result = self
             .handler
-            .send(kind, Arc::clone(&options.track), options.encodings)
+            .send(
+                kind,
+                Arc::clone(&options.track),
+                options.encodings,
+                options.codec.as_ref(),
+            )
             .await?;
         let id = match produce_callback(kind, send_result.rtp_parameters.clone()).await {
             Ok(id) => id,

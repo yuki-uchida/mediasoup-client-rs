@@ -2,7 +2,7 @@ use mediasoup::prelude::*;
 use mediasoup::worker::{WorkerLogLevel, WorkerSettings};
 use mediasoup_client_rs::mediasoup_types::data_structures::{DtlsState, ListenInfo, Protocol};
 use mediasoup_client_rs::mediasoup_types::rtp_parameters::{
-    MediaKind, MimeTypeAudio, MimeTypeVideo, RtpCapabilities, RtpCodecCapability,
+    MediaKind, MimeType, MimeTypeAudio, MimeTypeVideo, RtpCapabilities, RtpCodecCapability,
     RtpCodecParametersParameters, RtpEncodingParameters,
 };
 use mediasoup_client_rs::webrtc::media_stream::MediaStreamTrack;
@@ -52,6 +52,10 @@ fn router_media_codecs() -> Vec<RtpCodecCapability> {
 }
 
 async fn create_router() -> Router {
+    create_router_with_codecs(router_media_codecs()).await
+}
+
+async fn create_router_with_codecs(media_codecs: Vec<RtpCodecCapability>) -> Router {
     let worker_manager = WorkerManager::new();
     let mut worker_settings = WorkerSettings::default();
     worker_settings.log_level = WorkerLogLevel::Error;
@@ -61,7 +65,7 @@ async fn create_router() -> Router {
         .await
         .expect("failed to create worker");
     worker
-        .create_router(RouterOptions::new(router_media_codecs()))
+        .create_router(RouterOptions::new(media_codecs))
         .await
         .expect("failed to create router")
 }
@@ -425,6 +429,7 @@ async fn produces_two_simulcast_layers_with_rids() {
                     ..Default::default()
                 },
             ],
+            codec: None,
         })
         .await
         .expect("failed to produce simulcast video");
@@ -574,6 +579,7 @@ async fn switches_simulcast_consumer_to_preferred_spatial_layer() {
                     ..Default::default()
                 },
             ],
+            codec: None,
         })
         .await
         .expect("failed to produce simulcast video");
@@ -670,6 +676,107 @@ async fn switches_simulcast_consumer_to_preferred_spatial_layer() {
     stop.store(true, Ordering::SeqCst);
     let _ = send_task.await;
     switched.expect("consumer did not switch to spatial layer 1");
+
+    client_transport
+        .close()
+        .await
+        .expect("failed to close transport");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn produces_with_the_requested_codec() {
+    // Arrange: start a router that offers VP8 before H.264.
+    let vp8 = RtpCodecCapability::Video {
+        mime_type: MimeTypeVideo::Vp8,
+        preferred_payload_type: None,
+        clock_rate: NonZeroU32::new(90_000).unwrap(),
+        parameters: RtpCodecParametersParameters::default(),
+        rtcp_feedback: vec![],
+    };
+    let h264 = RtpCodecCapability::Video {
+        mime_type: MimeTypeVideo::H264,
+        preferred_payload_type: None,
+        clock_rate: NonZeroU32::new(90_000).unwrap(),
+        parameters: h264_parameters(),
+        rtcp_feedback: vec![],
+    };
+    let router = create_router_with_codecs(vec![vp8, h264.clone()]).await;
+    let server_transport = create_server_transport(&router).await;
+    let router_rtp_capabilities: RtpCapabilities =
+        serde_json::from_value(serde_json::to_value(router.rtp_capabilities()).unwrap())
+            .expect("failed to convert router RTP capabilities");
+
+    let mut device = Device::new();
+    device
+        .load(router_rtp_capabilities)
+        .await
+        .expect("failed to load device");
+    let client_transport = device
+        .create_send_transport(SendTransportOptions {
+            id: server_transport.id().to_string(),
+            ice_parameters: server_transport.ice_parameters().clone(),
+            ice_candidates: server_transport.ice_candidates().clone(),
+            dtls_parameters: server_transport.dtls_parameters(),
+            listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
+        })
+        .await
+        .expect("failed to create send transport");
+
+    let signaling_transport = server_transport.clone();
+    client_transport.on_connect(move |dtls_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        async move {
+            signaling_transport
+                .connect(WebRtcTransportRemoteParameters { dtls_parameters })
+                .await
+                .map_err(|error| Error::ConnectHandler(error.to_string()))
+        }
+    });
+
+    let server_producers: Arc<Mutex<HashMap<String, Producer>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let signaling_transport = server_transport.clone();
+    let signaling_producers = Arc::clone(&server_producers);
+    client_transport.on_produce(move |kind, rtp_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        let signaling_producers = Arc::clone(&signaling_producers);
+        async move {
+            let producer = signaling_transport
+                .produce(ProducerOptions::new(kind, rtp_parameters))
+                .await
+                .map_err(|error| Error::ProduceHandler(error.to_string()))?;
+            let id = producer.id().to_string();
+            signaling_producers
+                .lock()
+                .expect("server producers lock")
+                .insert(id.clone(), producer);
+            Ok(id)
+        }
+    });
+
+    // Act: produce video with H.264 selected.
+    let video_producer = client_transport
+        .produce(ProduceOptions {
+            track: video_track(),
+            encodings: Vec::new(),
+            codec: Some(h264),
+        })
+        .await
+        .expect("failed to produce H.264 video");
+    let server_producer = server_producers
+        .lock()
+        .expect("server producers lock")
+        .get(video_producer.id())
+        .cloned()
+        .expect("video producer should exist on server");
+
+    // Assert: the server Producer uses H.264 instead of the first codec, VP8.
+    assert_eq!(
+        server_producer.rtp_parameters().codecs[0].mime_type(),
+        MimeType::Video(MimeTypeVideo::H264)
+    );
 
     client_transport
         .close()
