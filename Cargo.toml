@@ -1,0 +1,20 @@
+[package]
+name = "mediasoup-client-rs"
+version = "0.1.0"
+edition = "2024"
+license = "ISC"
+description = "Rust port of mediasoup-client on top of webrtc-rs"
+
+[dependencies]
+async-trait = "0.1"
+futures = "0.3"
+h264-profile-level-id = "0.2"
+mediasoup-types = "0.10"
+rtc = "0.21.4"
+thiserror = "2"
+webrtc = "0.21.4"
+
+[dev-dependencies]
+mediasoup = "0.36"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
