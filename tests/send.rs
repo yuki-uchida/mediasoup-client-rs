@@ -46,7 +46,7 @@ fn router_media_codecs() -> Vec<RtpCodecCapability> {
             preferred_payload_type: None,
             clock_rate: NonZeroU32::new(90_000).unwrap(),
             parameters: h264_parameters(),
-            rtcp_feedback: vec![],
+            rtcp_feedback: vec![RtcpFeedback::NackPli],
         },
     ]
 }
@@ -495,6 +495,146 @@ async fn produces_two_simulcast_layers_with_rids() {
     .await
     .expect("simulcast RTP did not reach both layers");
     assert_eq!(stats.len(), 2);
+
+    client_transport
+        .close()
+        .await
+        .expect("failed to close transport");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notifies_producer_of_keyframe_requests() {
+    // Arrange: start a router, a server WebRtcTransport and a sending client transport.
+    let router = create_router().await;
+    let server_transport = create_server_transport(&router).await;
+    let router_rtp_capabilities: RtpCapabilities =
+        serde_json::from_value(serde_json::to_value(router.rtp_capabilities()).unwrap())
+            .expect("failed to convert router RTP capabilities");
+
+    let mut device = Device::new();
+    device
+        .load(router_rtp_capabilities)
+        .await
+        .expect("failed to load device");
+    let client_rtp_capabilities = device
+        .rtp_capabilities()
+        .expect("device should be loaded")
+        .clone();
+    let client_transport = device
+        .create_send_transport(SendTransportOptions {
+            id: server_transport.id().to_string(),
+            ice_parameters: server_transport.ice_parameters().clone(),
+            ice_candidates: server_transport.ice_candidates().clone(),
+            dtls_parameters: server_transport.dtls_parameters(),
+            listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ice_servers: Vec::new(),
+            ice_transport_policy: RTCIceTransportPolicy::All,
+        })
+        .await
+        .expect("failed to create send transport");
+
+    let signaling_transport = server_transport.clone();
+    client_transport.on_connect(move |dtls_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        async move {
+            signaling_transport
+                .connect(WebRtcTransportRemoteParameters { dtls_parameters })
+                .await
+                .map_err(|error| Error::ConnectHandler(error.to_string()))
+        }
+    });
+
+    let server_producers: Arc<Mutex<HashMap<String, Producer>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let signaling_transport = server_transport.clone();
+    let signaling_producers = Arc::clone(&server_producers);
+    client_transport.on_produce(move |kind, rtp_parameters| {
+        let signaling_transport = signaling_transport.clone();
+        let signaling_producers = Arc::clone(&signaling_producers);
+        async move {
+            let producer = signaling_transport
+                .produce(ProducerOptions::new(kind, rtp_parameters))
+                .await
+                .map_err(|error| Error::ProduceHandler(error.to_string()))?;
+            let id = producer.id().to_string();
+            signaling_producers
+                .lock()
+                .expect("server producers lock")
+                .insert(id.clone(), producer);
+            Ok(id)
+        }
+    });
+
+    let video_track = video_track();
+    let video_producer = client_transport
+        .produce(ProduceOptions::new(video_track.clone()))
+        .await
+        .expect("failed to produce video");
+    wait_for_state(&client_transport, TransportState::Connected).await;
+    let server_producer = server_producers
+        .lock()
+        .expect("server producers lock")
+        .get(video_producer.id())
+        .cloned()
+        .expect("video producer should exist on server");
+
+    // Arrange: send RTP so the server Producer creates its RTP stream.
+    let payload_type = video_producer.rtp_parameters().codecs[0].payload_type();
+    let ssrc = video_producer.rtp_parameters().encodings[0]
+        .ssrc
+        .expect("video ssrc");
+    video_track
+        .write_rtp(rtp_packet(
+            payload_type,
+            0,
+            0,
+            ssrc,
+            b"\x67keyframe-payload",
+        ))
+        .await
+        .expect("failed to write video RTP");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let stats = server_producer
+                .get_stats()
+                .await
+                .expect("failed to get server producer stats");
+            if stats.iter().any(|stat| stat.packet_count >= 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("video RTP did not reach the server Producer");
+
+    // Arrange: wait for the Producer to observe a key frame request.
+    let producer_for_wait = video_producer.clone();
+    let keyframe_wait = tokio::spawn(async move { producer_for_wait.keyframe_requested().await });
+
+    // Act: create a server Consumer and request a key frame from the server.
+    let direct_transport = router
+        .create_direct_transport(DirectTransportOptions::default())
+        .await
+        .expect("failed to create direct transport");
+    let consumer = direct_transport
+        .consume(ConsumerOptions::new(
+            server_producer.id(),
+            client_rtp_capabilities,
+        ))
+        .await
+        .expect("failed to create server consumer");
+    consumer
+        .request_key_frame()
+        .await
+        .expect("failed to request key frame");
+
+    // Assert: the Producer is notified of the key frame request.
+    timeout(Duration::from_secs(10), keyframe_wait)
+        .await
+        .expect("keyframe request timeout")
+        .expect("keyframe wait task panicked")
+        .expect("keyframe_requested failed");
 
     client_transport
         .close()

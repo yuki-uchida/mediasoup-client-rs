@@ -1,12 +1,12 @@
 //! Producer handle for a local media track sent over a SendTransport.
 
 use crate::error::{Error, Result};
-use crate::handler::Handler;
+use crate::handler::{Handler, is_keyframe_request};
 use mediasoup_types::rtp_parameters::{MediaKind, RtpParameters};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
-use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProducerState {
@@ -106,6 +106,23 @@ impl Producer {
     /// Whether the Producer is closed.
     pub fn closed(&self) -> bool {
         *self.inner.state.lock().expect("producer state lock") == ProducerState::Closed
+    }
+
+    /// Waits until the mediasoup server requests a key frame (PLI or FIR).
+    pub async fn keyframe_requested(&self) -> Result<()> {
+        loop {
+            match self.inner.track.poll().await {
+                Some(TrackLocalEvent::OnRtcpPacket(packets))
+                    if packets
+                        .iter()
+                        .any(|packet| is_keyframe_request(packet.as_ref())) =>
+                {
+                    return Ok(());
+                }
+                Some(_) => {}
+                None => return Err(Error::InvalidState("closed")),
+            }
+        }
     }
 
     /// Pauses sending media.

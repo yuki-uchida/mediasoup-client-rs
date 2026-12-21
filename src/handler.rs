@@ -14,12 +14,19 @@ use mediasoup_types::rtp_parameters::{
     MediaKind, RtpCapabilities, RtpCodecCapability, RtpCodecParameters, RtpEncodingParameters,
     RtpParameters,
 };
+use rtc::interceptor::{
+    Attribute, Interceptor, Packet as InterceptorPacket, Slot, StreamInfo, TaggedPacket,
+};
+use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
     RTCRtpEncodingParameters as WebRtcEncodingParameters, RTCRtpHeaderExtensionCapability,
     RtpCodecKind,
 };
-use std::collections::HashMap;
+use rtc::sansio::Protocol;
+use rtc::shared::error::Error as RtcError;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -106,6 +113,65 @@ struct NoopEventHandler;
 
 #[async_trait]
 impl PeerConnectionEventHandler for NoopEventHandler {}
+
+struct KeyframeRequestInterceptor {
+    read_queue: VecDeque<TaggedPacket>,
+    write_queue: VecDeque<TaggedPacket>,
+}
+
+impl KeyframeRequestInterceptor {
+    fn new() -> Self {
+        Self {
+            read_queue: VecDeque::new(),
+            write_queue: VecDeque::new(),
+        }
+    }
+}
+
+pub(crate) fn is_keyframe_request(packet: &dyn rtc::rtcp::Packet) -> bool {
+    let payload = packet.as_any();
+    payload.is::<PictureLossIndication>() || payload.is::<FullIntraRequest>()
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeRequestInterceptor {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = RtcError;
+    type Time = std::time::Instant;
+
+    fn handle_read(&mut self, mut msg: TaggedPacket) -> std::result::Result<(), Self::Error> {
+        if let InterceptorPacket::Rtcp(packets) = &msg.message.packet
+            && packets
+                .iter()
+                .any(|packet| is_keyframe_request(packet.as_ref()))
+        {
+            msg.message.add(Attribute::DeliverToApplication);
+        }
+        self.read_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.read_queue.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> std::result::Result<(), Self::Error> {
+        self.write_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.write_queue.pop_front()
+    }
+}
+
+impl Interceptor for KeyframeRequestInterceptor {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
 
 struct EventSink {
     state: Arc<Mutex<TransportState>>,
@@ -277,7 +343,10 @@ impl Handler {
     ) -> Result<Self> {
         let mut media_engine = MediaEngine::default();
         configure_media_engine(&mut media_engine, capabilities)?;
-        let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+        let mut registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+        if send_extended_rtp_capabilities.is_some() {
+            registry = registry.with(Slot::from(14_000), KeyframeRequestInterceptor::new());
+        }
 
         let tracks = Arc::new(Mutex::new(TrackRegistry::default()));
         let sink = Arc::new(EventSink {
@@ -822,6 +891,10 @@ mod tests {
         MimeTypeAudio, RtcpParameters, RtpCodecCapability, RtpCodecParameters,
         RtpCodecParametersParameters,
     };
+    use rtc::interceptor::AttributedPacket;
+    use rtc::rtcp::receiver_report::ReceiverReport;
+    use rtc::sansio::Protocol as _;
+    use rtc::shared::TransportContext;
     use std::net::Ipv4Addr;
     use std::num::{NonZeroU8, NonZeroU32};
     use std::time::Duration;
@@ -852,6 +925,14 @@ mod tests {
         DtlsParameters {
             role: DtlsRole::Auto,
             fingerprints: vec![DtlsFingerprint::Sha256 { value: [0; 32] }],
+        }
+    }
+
+    fn rtcp_packet(packets: Vec<Box<dyn rtc::rtcp::Packet>>) -> TaggedPacket {
+        TaggedPacket {
+            now: std::time::Instant::now(),
+            transport: TransportContext::default(),
+            message: AttributedPacket::new(InterceptorPacket::Rtcp(packets)),
         }
     }
 
@@ -1003,6 +1084,56 @@ mod tests {
             configuration.ice_transport_policy(),
             RTCIceTransportPolicy::Relay
         );
+    }
+
+    #[test]
+    fn forwards_rtcp_without_keyframe_requests() {
+        // Arrange: an interceptor and a compound packet with only a Receiver Report.
+        let mut interceptor = KeyframeRequestInterceptor::new();
+        let packet = rtcp_packet(vec![Box::new(ReceiverReport::default())]);
+
+        // Act: feed the packet into the interceptor's read path.
+        interceptor
+            .handle_read(packet)
+            .expect("failed to handle read");
+
+        // Assert: the Receiver Report is forwarded unchanged and not marked for the application.
+        let forwarded = interceptor
+            .poll_read()
+            .expect("Receiver Report was dropped");
+        let InterceptorPacket::Rtcp(packets) = &forwarded.message.packet else {
+            panic!("expected an RTCP packet");
+        };
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].as_any().is::<ReceiverReport>());
+        assert!(!forwarded.message.has(&Attribute::DeliverToApplication));
+    }
+
+    #[test]
+    fn marks_compound_keyframe_request_for_application_delivery() {
+        // Arrange: an interceptor and a compound packet carrying a PLI and a Receiver Report.
+        let mut interceptor = KeyframeRequestInterceptor::new();
+        let packet = rtcp_packet(vec![
+            Box::new(PictureLossIndication::default()),
+            Box::new(ReceiverReport::default()),
+        ]);
+
+        // Act: feed the compound packet into the interceptor's read path.
+        interceptor
+            .handle_read(packet)
+            .expect("failed to handle read");
+
+        // Assert: both RTCP packets remain and the packet is marked for application delivery.
+        let forwarded = interceptor
+            .poll_read()
+            .expect("compound RTCP packet was dropped");
+        let InterceptorPacket::Rtcp(packets) = &forwarded.message.packet else {
+            panic!("expected an RTCP packet");
+        };
+        assert_eq!(packets.len(), 2);
+        assert!(packets[0].as_any().is::<PictureLossIndication>());
+        assert!(packets[1].as_any().is::<ReceiverReport>());
+        assert!(forwarded.message.has(&Attribute::DeliverToApplication));
     }
 
     #[tokio::test]
