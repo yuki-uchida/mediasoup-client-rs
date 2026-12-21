@@ -1,6 +1,6 @@
 //! Receive transport.
 
-use crate::consumer::Consumer;
+use crate::consumer::{Consumer, ConsumerInit};
 use crate::error::{Error, Result};
 use crate::handler::{ConnectCallback, Handler, HandlerConfig};
 use crate::ortc;
@@ -110,7 +110,7 @@ pub struct RecvTransport {
     handler: Arc<Handler>,
     state: Arc<Mutex<TransportState>>,
     recv_rtp_capabilities: RtpCapabilities,
-    consumers: Mutex<HashMap<String, Consumer>>,
+    consumers: Arc<Mutex<HashMap<String, Consumer>>>,
 }
 
 impl RecvTransport {
@@ -138,7 +138,7 @@ impl RecvTransport {
             handler: Arc::new(handler),
             state,
             recv_rtp_capabilities,
-            consumers: Mutex::new(HashMap::new()),
+            consumers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -189,15 +189,16 @@ impl RecvTransport {
                 options.stream_id,
             )
             .await?;
-        let consumer = Consumer::new(
-            options.id,
-            options.producer_id,
-            options.kind,
-            options.rtp_parameters,
-            receive.local_id,
-            receive.track_rx,
-            Arc::clone(&self.handler),
-        );
+        let consumer = Consumer::new(ConsumerInit {
+            id: options.id,
+            producer_id: options.producer_id,
+            kind: options.kind,
+            rtp_parameters: options.rtp_parameters,
+            local_id: receive.local_id,
+            track_rx: receive.track_rx,
+            handler: Arc::clone(&self.handler),
+            transport_consumers: Arc::downgrade(&self.consumers),
+        });
         self.consumers
             .lock()
             .expect("consumers lock")
@@ -219,5 +220,152 @@ impl RecvTransport {
             consumer.transport_closed().await;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mediasoup_types::data_structures::{DtlsFingerprint, DtlsRole, IceCandidateType, Protocol};
+    use mediasoup_types::rtp_parameters::{
+        MimeTypeAudio, RtcpParameters, RtpCodecCapability, RtpCodecParameters,
+        RtpCodecParametersParameters, RtpEncodingParameters,
+    };
+    use std::net::Ipv4Addr;
+    use std::num::{NonZeroU8, NonZeroU32};
+    use std::time::Duration;
+
+    fn ice_parameters() -> IceParameters {
+        IceParameters {
+            username_fragment: "ufrag".to_owned(),
+            password: "passwordpasswordpassword".to_owned(),
+            ice_lite: Some(true),
+        }
+    }
+
+    fn ice_candidates() -> Vec<IceCandidate> {
+        vec![IceCandidate {
+            foundation: "f".to_owned(),
+            priority: 1,
+            address: "127.0.0.1".to_owned(),
+            protocol: Protocol::Udp,
+            port: 9999,
+            r#type: IceCandidateType::Host,
+            tcp_type: None,
+        }]
+    }
+
+    fn dtls_parameters() -> DtlsParameters {
+        DtlsParameters {
+            role: DtlsRole::Auto,
+            fingerprints: vec![DtlsFingerprint::Sha256 { value: [0; 32] }],
+        }
+    }
+
+    fn recv_capabilities() -> RtpCapabilities {
+        RtpCapabilities {
+            codecs: vec![RtpCodecCapability::Audio {
+                mime_type: MimeTypeAudio::Opus,
+                preferred_payload_type: Some(100),
+                clock_rate: NonZeroU32::new(48_000).unwrap(),
+                channels: NonZeroU8::new(2).unwrap(),
+                parameters: RtpCodecParametersParameters::default(),
+                rtcp_feedback: vec![],
+            }],
+            header_extensions: vec![],
+        }
+    }
+
+    fn consumer_rtp_parameters() -> RtpParameters {
+        RtpParameters {
+            mid: None,
+            codecs: vec![RtpCodecParameters::Audio {
+                mime_type: MimeTypeAudio::Opus,
+                payload_type: 100,
+                clock_rate: NonZeroU32::new(48_000).unwrap(),
+                channels: NonZeroU8::new(2).unwrap(),
+                parameters: RtpCodecParametersParameters::default(),
+                rtcp_feedback: vec![],
+            }],
+            header_extensions: vec![],
+            encodings: vec![RtpEncodingParameters {
+                ssrc: Some(0x1234_5678),
+                ..Default::default()
+            }],
+            rtcp: RtcpParameters {
+                cname: Some("cname".to_owned()),
+                reduced_size: true,
+            },
+            msid: None,
+        }
+    }
+
+    async fn create_recv_transport() -> RecvTransport {
+        let transport = RecvTransport::new(
+            RecvTransportOptions {
+                id: "transport".to_owned(),
+                ice_parameters: ice_parameters(),
+                ice_candidates: ice_candidates(),
+                dtls_parameters: dtls_parameters(),
+                listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                ice_servers: Vec::new(),
+                ice_transport_policy: RTCIceTransportPolicy::All,
+            },
+            recv_capabilities(),
+        )
+        .await
+        .expect("failed to create recv transport");
+        transport.on_connect(|_| async { Ok(()) });
+        transport
+    }
+
+    async fn consume_audio(transport: &RecvTransport, id: &str) -> Consumer {
+        transport
+            .consume(ConsumeOptions::new(
+                id,
+                "producer",
+                MediaKind::Audio,
+                consumer_rtp_parameters(),
+            ))
+            .await
+            .expect("failed to consume audio")
+    }
+
+    #[tokio::test]
+    async fn closing_consumer_resolves_pending_track_with_error() {
+        let transport = create_recv_transport().await;
+        let consumer = consume_audio(&transport, "consumer-1").await;
+
+        let consumer_for_track = consumer.clone();
+        let track_task = tokio::spawn(async move { consumer_for_track.track().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        consumer.close().await.expect("failed to close consumer");
+
+        let result = tokio::time::timeout(Duration::from_secs(2), track_task)
+            .await
+            .expect("track() did not resolve after close")
+            .expect("track task panicked");
+        assert!(result.is_err());
+
+        transport.close().await.expect("failed to close transport");
+    }
+
+    #[tokio::test]
+    async fn closing_consumer_removes_it_from_transport() {
+        let transport = create_recv_transport().await;
+        let consumer = consume_audio(&transport, "consumer-1").await;
+        assert_eq!(transport.consumers.lock().expect("consumers lock").len(), 1);
+
+        consumer.close().await.expect("failed to close consumer");
+
+        assert!(
+            transport
+                .consumers
+                .lock()
+                .expect("consumers lock")
+                .is_empty()
+        );
+        transport.close().await.expect("failed to close transport");
     }
 }

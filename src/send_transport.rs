@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::handler::{ConnectCallback, Handler, HandlerConfig};
 use crate::ortc;
-use crate::producer::Producer;
+use crate::producer::{Producer, ProducerInit};
 use crate::transport::TransportState;
 use mediasoup_types::data_structures::{DtlsParameters, IceCandidate, IceParameters};
 use mediasoup_types::rtp_parameters::{
@@ -89,7 +89,7 @@ pub struct SendTransport {
     state: Arc<Mutex<TransportState>>,
     send_rtp_capabilities: RtpCapabilities,
     produce_callback: Mutex<Option<ProduceCallback>>,
-    producers: Mutex<HashMap<String, Producer>>,
+    producers: Arc<Mutex<HashMap<String, Producer>>>,
 }
 
 impl SendTransport {
@@ -120,7 +120,7 @@ impl SendTransport {
             state,
             send_rtp_capabilities,
             produce_callback: Mutex::new(None),
-            producers: Mutex::new(HashMap::new()),
+            producers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -192,14 +192,15 @@ impl SendTransport {
                 return Err(error);
             }
         };
-        let producer = Producer::new(
+        let producer = Producer::new(ProducerInit {
             id,
-            send_result.local_id,
+            local_id: send_result.local_id,
             kind,
-            send_result.rtp_parameters,
-            options.track,
-            Arc::clone(&self.handler),
-        );
+            rtp_parameters: send_result.rtp_parameters,
+            track: options.track,
+            handler: Arc::clone(&self.handler),
+            transport_producers: Arc::downgrade(&self.producers),
+        });
         self.producers
             .lock()
             .expect("producers lock")
@@ -221,5 +222,104 @@ impl SendTransport {
             producer.transport_closed().await;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handler::get_native_rtp_capabilities;
+    use mediasoup_types::data_structures::{DtlsFingerprint, DtlsRole, IceCandidateType, Protocol};
+    use mediasoup_types::rtp_parameters::{
+        MimeTypeAudio, RtpCodecCapability, RtpCodecParametersParameters,
+    };
+    use std::net::Ipv4Addr;
+    use std::num::{NonZeroU8, NonZeroU32};
+    use webrtc::media_stream::MediaStreamTrack;
+    use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+
+    fn router_capabilities() -> RtpCapabilities {
+        RtpCapabilities {
+            codecs: vec![RtpCodecCapability::Audio {
+                mime_type: MimeTypeAudio::Opus,
+                preferred_payload_type: Some(100),
+                clock_rate: NonZeroU32::new(48_000).unwrap(),
+                channels: NonZeroU8::new(2).unwrap(),
+                parameters: RtpCodecParametersParameters::default(),
+                rtcp_feedback: vec![],
+            }],
+            header_extensions: vec![],
+        }
+    }
+
+    async fn create_send_transport() -> SendTransport {
+        let router_capabilities = router_capabilities();
+        let native_capabilities = get_native_rtp_capabilities()
+            .await
+            .expect("failed to query native capabilities");
+        let extended =
+            ortc::get_extended_rtp_capabilities(&native_capabilities, &router_capabilities);
+        let send_rtp_capabilities = ortc::get_send_rtp_capabilities(&extended);
+        let transport = SendTransport::new(
+            SendTransportOptions {
+                id: "transport".to_owned(),
+                ice_parameters: IceParameters {
+                    username_fragment: "ufrag".to_owned(),
+                    password: "passwordpasswordpassword".to_owned(),
+                    ice_lite: Some(true),
+                },
+                ice_candidates: vec![IceCandidate {
+                    foundation: "f".to_owned(),
+                    priority: 1,
+                    address: "127.0.0.1".to_owned(),
+                    protocol: Protocol::Udp,
+                    port: 9999,
+                    r#type: IceCandidateType::Host,
+                    tcp_type: None,
+                }],
+                dtls_parameters: DtlsParameters {
+                    role: DtlsRole::Auto,
+                    fingerprints: vec![DtlsFingerprint::Sha256 { value: [0; 32] }],
+                },
+                listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                ice_servers: Vec::new(),
+                ice_transport_policy: RTCIceTransportPolicy::All,
+            },
+            send_rtp_capabilities,
+            extended,
+        )
+        .await
+        .expect("failed to create send transport");
+        transport.on_connect(|_| async { Ok(()) });
+        transport.on_produce(|_, _| async { Ok("producer-1".to_owned()) });
+        transport
+    }
+
+    #[tokio::test]
+    async fn closing_producer_removes_it_from_transport() {
+        let transport = create_send_transport().await;
+        let track: Arc<dyn TrackLocal> = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            "stream-1".to_owned(),
+            "track-1".to_owned(),
+            "audio".to_owned(),
+            RtpCodecKind::Audio,
+            vec![],
+        )));
+        let producer = transport
+            .produce(ProduceOptions::new(track))
+            .await
+            .expect("failed to produce audio");
+        assert_eq!(transport.producers.lock().expect("producers lock").len(), 1);
+
+        producer.close().await.expect("failed to close producer");
+
+        assert!(
+            transport
+                .producers
+                .lock()
+                .expect("producers lock")
+                .is_empty()
+        );
+        transport.close().await.expect("failed to close transport");
     }
 }

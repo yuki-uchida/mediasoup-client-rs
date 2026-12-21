@@ -3,8 +3,9 @@
 use crate::error::{Error, Result};
 use crate::handler::Handler;
 use mediasoup_types::rtp_parameters::{MediaKind, RtpParameters};
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use webrtc::media_stream::track_local::TrackLocal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,14 +21,26 @@ struct ProducerInner {
     kind: MediaKind,
     rtp_parameters: RtpParameters,
     track: Arc<dyn TrackLocal>,
+    lifecycle_lock: futures::lock::Mutex<()>,
     state: Mutex<ProducerState>,
     handler: Arc<Handler>,
+    transport_producers: Weak<Mutex<HashMap<String, Producer>>>,
 }
 
 /// A Producer represents a local media source sent over a transport.
 #[derive(Clone)]
 pub struct Producer {
     inner: Arc<ProducerInner>,
+}
+
+pub(crate) struct ProducerInit {
+    pub id: String,
+    pub local_id: String,
+    pub kind: MediaKind,
+    pub rtp_parameters: RtpParameters,
+    pub track: Arc<dyn TrackLocal>,
+    pub handler: Arc<Handler>,
+    pub transport_producers: Weak<Mutex<HashMap<String, Producer>>>,
 }
 
 impl fmt::Debug for Producer {
@@ -40,14 +53,16 @@ impl fmt::Debug for Producer {
 }
 
 impl Producer {
-    pub(crate) fn new(
-        id: String,
-        local_id: String,
-        kind: MediaKind,
-        rtp_parameters: RtpParameters,
-        track: Arc<dyn TrackLocal>,
-        handler: Arc<Handler>,
-    ) -> Self {
+    pub(crate) fn new(init: ProducerInit) -> Self {
+        let ProducerInit {
+            id,
+            local_id,
+            kind,
+            rtp_parameters,
+            track,
+            handler,
+            transport_producers,
+        } = init;
         Self {
             inner: Arc::new(ProducerInner {
                 id,
@@ -55,8 +70,10 @@ impl Producer {
                 kind,
                 rtp_parameters,
                 track,
+                lifecycle_lock: futures::lock::Mutex::new(()),
                 state: Mutex::new(ProducerState::Active),
                 handler,
+                transport_producers,
             }),
         }
     }
@@ -93,6 +110,7 @@ impl Producer {
 
     /// Pauses sending media.
     pub async fn pause(&self) -> Result<()> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         {
             let state = self.inner.state.lock().expect("producer state lock");
             match *state {
@@ -112,6 +130,7 @@ impl Producer {
 
     /// Resumes sending media.
     pub async fn resume(&self) -> Result<()> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         {
             let state = self.inner.state.lock().expect("producer state lock");
             match *state {
@@ -131,16 +150,24 @@ impl Producer {
 
     /// Closes the Producer.
     pub async fn close(&self) -> Result<()> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         if self.closed() {
             return Ok(());
         }
         let result = self.inner.handler.stop_sending(&self.inner.local_id).await;
         *self.inner.state.lock().expect("producer state lock") = ProducerState::Closed;
         self.inner.track.stop().await;
+        if let Some(producers) = self.inner.transport_producers.upgrade() {
+            producers
+                .lock()
+                .expect("producers lock")
+                .remove(&self.inner.id);
+        }
         result
     }
 
     pub(crate) async fn transport_closed(&self) {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         let should_stop = {
             let mut state = self.inner.state.lock().expect("producer state lock");
             if *state == ProducerState::Closed {

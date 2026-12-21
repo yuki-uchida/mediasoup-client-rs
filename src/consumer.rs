@@ -4,8 +4,9 @@ use crate::error::{Error, Result};
 use crate::handler::Handler;
 use futures::channel::oneshot;
 use mediasoup_types::rtp_parameters::{MediaKind, RtpParameters};
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use webrtc::media_stream::track_remote::TrackRemote;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,14 +25,27 @@ struct ConsumerInner {
     track: Mutex<Option<Arc<dyn TrackRemote>>>,
     track_rx: Mutex<Option<oneshot::Receiver<Arc<dyn TrackRemote>>>>,
     track_lock: futures::lock::Mutex<()>,
+    lifecycle_lock: futures::lock::Mutex<()>,
     state: Mutex<ConsumerState>,
     handler: Arc<Handler>,
+    transport_consumers: Weak<Mutex<HashMap<String, Consumer>>>,
 }
 
 /// A Consumer represents a remote media source received over a transport.
 #[derive(Clone)]
 pub struct Consumer {
     inner: Arc<ConsumerInner>,
+}
+
+pub(crate) struct ConsumerInit {
+    pub id: String,
+    pub producer_id: String,
+    pub kind: MediaKind,
+    pub rtp_parameters: RtpParameters,
+    pub local_id: String,
+    pub track_rx: oneshot::Receiver<Arc<dyn TrackRemote>>,
+    pub handler: Arc<Handler>,
+    pub transport_consumers: Weak<Mutex<HashMap<String, Consumer>>>,
 }
 
 impl fmt::Debug for Consumer {
@@ -45,15 +59,17 @@ impl fmt::Debug for Consumer {
 }
 
 impl Consumer {
-    pub(crate) fn new(
-        id: String,
-        producer_id: String,
-        kind: MediaKind,
-        rtp_parameters: RtpParameters,
-        local_id: String,
-        track_rx: oneshot::Receiver<Arc<dyn TrackRemote>>,
-        handler: Arc<Handler>,
-    ) -> Self {
+    pub(crate) fn new(init: ConsumerInit) -> Self {
+        let ConsumerInit {
+            id,
+            producer_id,
+            kind,
+            rtp_parameters,
+            local_id,
+            track_rx,
+            handler,
+            transport_consumers,
+        } = init;
         Self {
             inner: Arc::new(ConsumerInner {
                 id,
@@ -64,8 +80,10 @@ impl Consumer {
                 track: Mutex::new(None),
                 track_rx: Mutex::new(Some(track_rx)),
                 track_lock: futures::lock::Mutex::new(()),
+                lifecycle_lock: futures::lock::Mutex::new(()),
                 state: Mutex::new(ConsumerState::Active),
                 handler,
+                transport_consumers,
             }),
         }
     }
@@ -114,7 +132,11 @@ impl Consumer {
             .ok_or(Error::InvalidState("track unavailable"))?;
         let track = rx
             .await
-            .map_err(|_| Error::InvalidState("transport closed before track arrived"))?;
+            .map_err(|_| Error::InvalidState("consumer closed"))?;
+        if self.closed() {
+            track.stop().await;
+            return Err(Error::InvalidState("closed"));
+        }
         *self.inner.track.lock().expect("consumer track lock") = Some(Arc::clone(&track));
         Ok(track)
     }
@@ -131,6 +153,7 @@ impl Consumer {
 
     /// Pauses receiving media.
     pub async fn pause(&self) -> Result<()> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         {
             let state = self.inner.state.lock().expect("consumer state lock");
             match *state {
@@ -149,6 +172,7 @@ impl Consumer {
 
     /// Resumes receiving media.
     pub async fn resume(&self) -> Result<()> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         {
             let state = self.inner.state.lock().expect("consumer state lock");
             match *state {
@@ -167,20 +191,28 @@ impl Consumer {
 
     /// Closes the Consumer.
     pub async fn close(&self) -> Result<()> {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         if self.closed() {
             return Ok(());
         }
+        *self.inner.state.lock().expect("consumer state lock") = ConsumerState::Closed;
         let result = self
             .inner
             .handler
-            .stop_receiving(&self.inner.local_id)
+            .stop_receiving(&self.inner.local_id, &self.inner.id)
             .await;
-        *self.inner.state.lock().expect("consumer state lock") = ConsumerState::Closed;
         self.stop_track().await;
+        if let Some(consumers) = self.inner.transport_consumers.upgrade() {
+            consumers
+                .lock()
+                .expect("consumers lock")
+                .remove(&self.inner.id);
+        }
         result
     }
 
     pub(crate) async fn transport_closed(&self) {
+        let _guard = self.inner.lifecycle_lock.lock().await;
         let should_stop = {
             let mut state = self.inner.state.lock().expect("consumer state lock");
             if *state == ConsumerState::Closed {

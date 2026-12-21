@@ -79,6 +79,11 @@ impl TrackRegistry {
         self.waiters.remove(track_id);
     }
 
+    fn remove_track(&mut self, track_id: &str) -> Option<Arc<dyn TrackRemote>> {
+        self.waiters.remove(track_id);
+        self.tracks.remove(track_id)
+    }
+
     fn on_track(&mut self, track_id: String, track: Arc<dyn TrackRemote>) {
         self.tracks.insert(track_id.clone(), Arc::clone(&track));
         if let Some(waiters) = self.waiters.remove(&track_id) {
@@ -508,8 +513,16 @@ impl Handler {
         self.renegotiate(offer_sdp).await
     }
 
-    pub(crate) async fn stop_receiving(&self, mid: &str) -> Result<()> {
+    pub(crate) async fn stop_receiving(&self, mid: &str, track_id: &str) -> Result<()> {
         let _guard = self.op_lock.lock().await;
+        let removed_track = self
+            .tracks
+            .lock()
+            .expect("track registry lock")
+            .remove_track(track_id);
+        if let Some(track) = removed_track {
+            track.stop().await;
+        }
         if self.is_closed() {
             return Ok(());
         }
@@ -738,7 +751,177 @@ fn build_rtc_configuration(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use webrtc::peer_connection::{RTCIceServer, RTCIceTransportPolicy};
+    use crate::consumer::{Consumer, ConsumerInit};
+    use crate::producer::{Producer, ProducerInit};
+    use mediasoup_types::data_structures::{DtlsFingerprint, IceCandidateType, Protocol};
+    use mediasoup_types::rtp_parameters::{
+        MimeTypeAudio, RtcpParameters, RtpCodecCapability, RtpCodecParameters,
+        RtpCodecParametersParameters,
+    };
+    use std::net::Ipv4Addr;
+    use std::num::{NonZeroU8, NonZeroU32};
+    use std::time::Duration;
+    use webrtc::media_stream::MediaStreamTrack;
+    use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+
+    fn ice_parameters() -> IceParameters {
+        IceParameters {
+            username_fragment: "ufrag".to_owned(),
+            password: "passwordpasswordpassword".to_owned(),
+            ice_lite: Some(true),
+        }
+    }
+
+    fn ice_candidates() -> Vec<IceCandidate> {
+        vec![IceCandidate {
+            foundation: "f".to_owned(),
+            priority: 1,
+            address: "127.0.0.1".to_owned(),
+            protocol: Protocol::Udp,
+            port: 9999,
+            r#type: IceCandidateType::Host,
+            tcp_type: None,
+        }]
+    }
+
+    fn dtls_parameters() -> DtlsParameters {
+        DtlsParameters {
+            role: DtlsRole::Auto,
+            fingerprints: vec![DtlsFingerprint::Sha256 { value: [0; 32] }],
+        }
+    }
+
+    fn recv_capabilities() -> RtpCapabilities {
+        RtpCapabilities {
+            codecs: vec![RtpCodecCapability::Audio {
+                mime_type: MimeTypeAudio::Opus,
+                preferred_payload_type: Some(100),
+                clock_rate: NonZeroU32::new(48_000).unwrap(),
+                channels: NonZeroU8::new(2).unwrap(),
+                parameters: RtpCodecParametersParameters::default(),
+                rtcp_feedback: vec![],
+            }],
+            header_extensions: vec![],
+        }
+    }
+
+    fn consumer_rtp_parameters() -> RtpParameters {
+        RtpParameters {
+            mid: None,
+            codecs: vec![RtpCodecParameters::Audio {
+                mime_type: MimeTypeAudio::Opus,
+                payload_type: 100,
+                clock_rate: NonZeroU32::new(48_000).unwrap(),
+                channels: NonZeroU8::new(2).unwrap(),
+                parameters: RtpCodecParametersParameters::default(),
+                rtcp_feedback: vec![],
+            }],
+            header_extensions: vec![],
+            encodings: vec![mediasoup_types::rtp_parameters::RtpEncodingParameters {
+                ssrc: Some(0x1234_5678),
+                ..Default::default()
+            }],
+            rtcp: RtcpParameters {
+                cname: Some("cname".to_owned()),
+                reduced_size: true,
+            },
+            msid: None,
+        }
+    }
+
+    async fn create_consumer() -> (Arc<Handler>, Consumer) {
+        let state = Arc::new(Mutex::new(TransportState::New));
+        let handler = Arc::new(
+            Handler::new(
+                HandlerConfig {
+                    ice_parameters: ice_parameters(),
+                    ice_candidates: ice_candidates(),
+                    dtls_parameters: dtls_parameters(),
+                    listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    ice_servers: Vec::new(),
+                    ice_transport_policy: RTCIceTransportPolicy::All,
+                },
+                &recv_capabilities(),
+                state,
+            )
+            .await
+            .expect("failed to create handler"),
+        );
+        handler.set_connect_callback(Arc::new(|_| Box::pin(async { Ok(()) })));
+        let receive = handler
+            .receive(
+                "consumer-1",
+                MediaKind::Audio,
+                consumer_rtp_parameters(),
+                None,
+            )
+            .await
+            .expect("failed to receive media");
+        let consumer = Consumer::new(ConsumerInit {
+            id: "consumer-1".to_owned(),
+            producer_id: "producer-1".to_owned(),
+            kind: MediaKind::Audio,
+            rtp_parameters: consumer_rtp_parameters(),
+            local_id: receive.local_id,
+            track_rx: receive.track_rx,
+            handler: Arc::clone(&handler),
+            transport_consumers: Arc::downgrade(&Arc::new(Mutex::new(
+                std::collections::HashMap::new(),
+            ))),
+        });
+        (handler, consumer)
+    }
+
+    async fn create_producer() -> (Arc<Handler>, Producer) {
+        let native_capabilities = get_native_rtp_capabilities()
+            .await
+            .expect("failed to query native capabilities");
+        let extended =
+            ortc::get_extended_rtp_capabilities(&native_capabilities, &recv_capabilities());
+        let send_capabilities = ortc::get_send_rtp_capabilities(&extended);
+        let state = Arc::new(Mutex::new(TransportState::New));
+        let handler = Arc::new(
+            Handler::new_send(
+                HandlerConfig {
+                    ice_parameters: ice_parameters(),
+                    ice_candidates: ice_candidates(),
+                    dtls_parameters: dtls_parameters(),
+                    listen_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    ice_servers: Vec::new(),
+                    ice_transport_policy: RTCIceTransportPolicy::All,
+                },
+                &send_capabilities,
+                extended,
+                state,
+            )
+            .await
+            .expect("failed to create send handler"),
+        );
+        handler.set_connect_callback(Arc::new(|_| Box::pin(async { Ok(()) })));
+        let track: Arc<dyn TrackLocal> = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            "stream-1".to_owned(),
+            "track-1".to_owned(),
+            "audio".to_owned(),
+            RtpCodecKind::Audio,
+            vec![],
+        )));
+        let send = handler
+            .send(MediaKind::Audio, Arc::clone(&track), Vec::new())
+            .await
+            .expect("failed to send media");
+        let producer = Producer::new(ProducerInit {
+            id: "producer-1".to_owned(),
+            local_id: send.local_id,
+            kind: MediaKind::Audio,
+            rtp_parameters: send.rtp_parameters,
+            track,
+            handler: Arc::clone(&handler),
+            transport_producers: Arc::downgrade(&Arc::new(Mutex::new(
+                std::collections::HashMap::new(),
+            ))),
+        });
+        (handler, producer)
+    }
 
     #[test]
     fn builds_rtc_configuration_with_ice_options() {
@@ -756,5 +939,87 @@ mod tests {
             configuration.ice_transport_policy(),
             RTCIceTransportPolicy::Relay
         );
+    }
+
+    #[tokio::test]
+    async fn pause_does_not_overwrite_closed_state() {
+        let (handler, consumer) = create_consumer().await;
+        let guard = handler.op_lock.lock().await;
+
+        let pause_consumer = consumer.clone();
+        let pause_task = tokio::spawn(async move { pause_consumer.pause().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let close_consumer = consumer.clone();
+        let close_task = tokio::spawn(async move { close_consumer.close().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(guard);
+
+        let close_result = close_task.await.expect("close task panicked");
+        let _pause_result = pause_task.await.expect("pause task panicked");
+        assert!(close_result.is_ok());
+        assert!(consumer.closed());
+        assert!(!consumer.paused());
+    }
+
+    #[tokio::test]
+    async fn resume_does_not_overwrite_closed_state() {
+        let (handler, consumer) = create_consumer().await;
+        consumer.pause().await.expect("failed to pause consumer");
+        let guard = handler.op_lock.lock().await;
+
+        let resume_consumer = consumer.clone();
+        let resume_task = tokio::spawn(async move { resume_consumer.resume().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let close_consumer = consumer.clone();
+        let close_task = tokio::spawn(async move { close_consumer.close().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(guard);
+
+        let close_result = close_task.await.expect("close task panicked");
+        let _resume_result = resume_task.await.expect("resume task panicked");
+        assert!(close_result.is_ok());
+        assert!(consumer.closed());
+        assert!(!consumer.paused());
+    }
+
+    #[tokio::test]
+    async fn producer_pause_does_not_overwrite_closed_state() {
+        let (handler, producer) = create_producer().await;
+        let guard = handler.op_lock.lock().await;
+
+        let close_producer = producer.clone();
+        let close_task = tokio::spawn(async move { close_producer.close().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let pause_producer = producer.clone();
+        let pause_task = tokio::spawn(async move { pause_producer.pause().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(guard);
+
+        let close_result = close_task.await.expect("close task panicked");
+        let _pause_result = pause_task.await.expect("pause task panicked");
+        assert!(close_result.is_ok());
+        assert!(producer.closed());
+        assert!(!producer.paused());
+    }
+
+    #[tokio::test]
+    async fn producer_resume_does_not_overwrite_closed_state() {
+        let (handler, producer) = create_producer().await;
+        producer.pause().await.expect("failed to pause producer");
+        let guard = handler.op_lock.lock().await;
+
+        let close_producer = producer.clone();
+        let close_task = tokio::spawn(async move { close_producer.close().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let resume_producer = producer.clone();
+        let resume_task = tokio::spawn(async move { resume_producer.resume().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(guard);
+
+        let close_result = close_task.await.expect("close task panicked");
+        let _resume_result = resume_task.await.expect("resume task panicked");
+        assert!(close_result.is_ok());
+        assert!(producer.closed());
+        assert!(!producer.paused());
     }
 }
